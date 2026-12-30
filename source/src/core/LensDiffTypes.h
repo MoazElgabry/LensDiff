@@ -142,6 +142,10 @@ struct LensDiffParams {
     LensDiffDebugView debugView = LensDiffDebugView::Final;
     LensDiffInputTransfer inputTransfer = LensDiffInputTransfer::Linear;
     bool resolutionAware = false;
+    // Compatibility switch for projects/presets authored before the PSF
+    // calibration was decoupled from pupil resolution and kernel radius.
+    // New projects use the decoupled analytic calibration by default.
+    bool legacyPsfCalibration = false;
 
     double threshold = 4.0;
     double softnessStops = 1.0;
@@ -227,6 +231,7 @@ struct LensDiffPsfBankKey {
     int vaneCount = 0;
     int pupilResolution = 0;
     int frameShortSidePx = 0;
+    bool legacyPsfCalibration = false;
     std::string customAperturePath;
     bool customApertureNormalize = true;
     bool customApertureInvert = false;
@@ -264,6 +269,7 @@ struct LensDiffPsfBankKey {
                vaneCount == other.vaneCount &&
                pupilResolution == other.pupilResolution &&
                frameShortSidePx == other.frameShortSidePx &&
+               legacyPsfCalibration == other.legacyPsfCalibration &&
                customAperturePath == other.customAperturePath &&
                customApertureNormalize == other.customApertureNormalize &&
                customApertureInvert == other.customApertureInvert &&
@@ -360,9 +366,17 @@ inline int ResolveLensDiffReferenceKernelRadiusPx(const LensDiffParams& params) 
     return ResolveLensDiffKernelRadiusPxAtShortSide(params, ResolveLensDiffReferenceShortSidePx(params));
 }
 
-// workingRadius / referenceRadius: multiply the reference scaleFactor
+// Working/reference short-side ratio: multiply the reference scaleFactor
 // by this when resampling the raw PSF into a working-resolution kernel.
+// The decoupled calibration uses the exact resolution ratio so kernel
+// radius no longer perturbs the diffraction scale through ceil rounding.
+// Legacy calibration keeps the old radius-derived ratio for look parity.
 inline float ResolveLensDiffKernelRadiusScale(const LensDiffParams& params) {
+    if (!params.legacyPsfCalibration) {
+        const int referenceShortSide = std::max(1, ResolveLensDiffReferenceShortSidePx(params));
+        const int workingShortSide = std::max(1, ResolveLensDiffOpticsShortSidePx(params));
+        return static_cast<float>(workingShortSide) / static_cast<float>(referenceShortSide);
+    }
     const int referenceRadius = std::max(1, ResolveLensDiffReferenceKernelRadiusPx(params));
     const int workingRadius = std::max(1, ResolveLensDiffMaxKernelRadiusPx(params));
     return static_cast<float>(workingRadius) / static_cast<float>(referenceRadius);

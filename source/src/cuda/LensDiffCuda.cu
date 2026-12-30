@@ -798,6 +798,7 @@ std::uint64_t diagnosticPsfKeyHash(const LensDiffPsfBankKey& key) {
     hashAppendValue(os, key.vaneCount);
     hashAppendValue(os, key.pupilResolution);
     hashAppendValue(os, key.frameShortSidePx);
+    hashAppendValue(os, key.legacyPsfCalibration ? 1 : 0);
     hashAppendValue(os, key.maxKernelRadiusPx);
     hashAppendValue(os, key.customAperturePath);
     hashAppendValue(os, key.customApertureNormalize);
@@ -7850,8 +7851,11 @@ float resolveReferenceFirstZeroRadiusCuda(const LensDiffParams& params,
     if (ok != nullptr) {
         *ok = true;
     }
+    if (!params.legacyPsfCalibration) {
+        return GetLensDiffReferenceFirstZeroRadius(pupilSize, rawPsfSize);
+    }
     if (cudaDebugEnvEnabled("LENSDIFF_CUDA_CPU_REF_PSF")) {
-        return GetLensDiffReferenceFirstZeroRadiusCached(pupilSize, rawPsfSize);
+        return GetLensDiffLegacyReferenceFirstZeroRadiusCached(pupilSize, rawPsfSize);
     }
     static std::mutex radiusCacheMutex;
     static std::map<std::pair<int, int>, float> radiusCache;
@@ -7902,11 +7906,10 @@ bool buildPsfBankGlobalOnlyCuda(const LensDiffParams& params,
     LensDiffScopedTimer timer("cuda-psf-bank-global");
 
     const int pupilSize = GetLensDiffEffectivePupilResolution(params.pupilResolution);
-    // The raw PSF grid is sized from the fixed-reference radius so its
-    // sampling never depends on the working resolution; only the final
-    // kernel resampling scales to the working radius.
-    const int rawPsfSize = ChooseLensDiffRawPsfSize(
-        pupilSize, std::max(4, ResolveLensDiffReferenceKernelRadiusPx(params)));
+    // Raw PSF grid is decoupled from the working kernel radius and snapped
+    // to an even 5-smooth FFT size; only the final kernel resampling scales
+    // to the working radius. Legacy calibration keeps the old grid policy.
+    const int rawPsfSize = ChooseLensDiffRawPsfSize(params);
     DeviceBuffer<float> devicePupil;
     DeviceBuffer<float> devicePhase;
     bool hasPhase = false;
@@ -8004,8 +8007,7 @@ bool buildFieldZoneCachesBatchedCuda(const LensDiffParams& params,
         return false;
     }
     const int pupilSize = GetLensDiffEffectivePupilResolution(params.pupilResolution);
-    const int rawPsfSize = ChooseLensDiffRawPsfSize(
-        pupilSize, std::max(4, ResolveLensDiffReferenceKernelRadiusPx(params)));
+    const int rawPsfSize = ChooseLensDiffRawPsfSize(params);
     const std::size_t rawCount = static_cast<std::size_t>(rawPsfSize) * rawPsfSize;
     constexpr int zoneCount = 9;
     const bool needDisplay = cudaPsfDebugNeedsDisplay(params.debugView);
@@ -8482,8 +8484,7 @@ bool buildPsfBankWithFieldBatchedFinalizeCuda(const LensDiffParams& params,
     const LensDiffPsfBankKey key = MakeLensDiffPsfBankKey(params);
     const LensDiffFieldKey fieldKey = MakeLensDiffFieldKey(params);
     const int pupilSize = GetLensDiffEffectivePupilResolution(params.pupilResolution);
-    const int rawPsfSize = ChooseLensDiffRawPsfSize(
-        pupilSize, std::max(4, ResolveLensDiffReferenceKernelRadiusPx(params)));
+    const int rawPsfSize = ChooseLensDiffRawPsfSize(params);
     const bool needDisplay = cudaPsfDebugNeedsDisplay(params.debugView);
     const bool hostBinsReady = !cudaPsfDebugNeedsHostBins(params.debugView) || !cache.hostBinsDeferred;
     const bool globalReusable =
@@ -8527,9 +8528,7 @@ bool buildPsfBankWithFieldBatchedFinalizeCuda(const LensDiffParams& params,
             BankPlan plan;
             plan.params = meta.resolvedParams;
             plan.pupilSize = GetLensDiffEffectivePupilResolution(meta.resolvedParams.pupilResolution);
-            plan.rawPsfSize = ChooseLensDiffRawPsfSize(
-                plan.pupilSize,
-                std::max(4, ResolveLensDiffReferenceKernelRadiusPx(meta.resolvedParams)));
+            plan.rawPsfSize = ChooseLensDiffRawPsfSize(plan.params);
             plan.zoneIndex = zoneIndex;
             plans.push_back(std::move(plan));
         }

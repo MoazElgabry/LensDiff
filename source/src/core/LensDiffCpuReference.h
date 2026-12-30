@@ -8,7 +8,11 @@
 
 int GetLensDiffEffectivePupilResolution(int requested);
 
-int ChooseLensDiffRawPsfSize(int pupilSize, int maxKernelRadiusPx);
+// Decoupled raw PSF grid: sized only from the pupil rasterization quality
+// and snapped to an even 5-smooth FFT length. Legacy calibration keeps the
+// old max(2*pupil, 512, 4*referenceKernelRadius) grid for look parity.
+int ChooseLensDiffRawPsfSize(const LensDiffParams& params);
+int ChooseLensDiffLegacyRawPsfSize(int pupilSize, int maxKernelRadiusPx);
 
 LensDiffPsfBankKey MakeLensDiffPsfBankKey(const LensDiffParams& params);
 LensDiffFieldKey MakeLensDiffFieldKey(const LensDiffParams& params);
@@ -41,7 +45,15 @@ float EstimateLensDiffFirstMinimumRadius(const std::vector<float>& shiftedRawPsf
 std::vector<float> GetLensDiffSpectralWavelengths(LensDiffSpectralMode mode);
 std::shared_ptr<const std::vector<float>> GetLensDiffReferenceRawPsfCached(int pupilSize,
                                                                            int rawPsfSize);
-float GetLensDiffReferenceFirstZeroRadiusCached(int pupilSize, int rawPsfSize);
+// Analytic Airy first-zero radius in raw PSF pixels for a clear circular
+// reference pupil rasterized at pupilSize into a rawPsfSize grid.
+float GetLensDiffReferenceFirstZeroRadius(int pupilSize, int rawPsfSize);
+// Legacy measured first-minimum estimator on the old raw PSF grid. Kept
+// only for the legacy calibration compatibility mode and preset migration.
+float GetLensDiffLegacyReferenceFirstZeroRadiusCached(int pupilSize, int rawPsfSize);
+float ResolveLensDiffReferenceFirstZeroRadius(const LensDiffParams& params,
+                                              int pupilSize,
+                                              int rawPsfSize);
 
 void FinalizeLensDiffPsfBankFromRawPsf(const LensDiffParams& params,
                                        const LensDiffPsfBankKey& key,

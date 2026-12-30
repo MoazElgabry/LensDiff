@@ -24,7 +24,7 @@
 
 
 std::shared_ptr<const std::vector<float>> GetLensDiffReferenceRawPsfCached(int pupilSize, int rawPsfSize);
-float GetLensDiffReferenceFirstZeroRadiusCached(int pupilSize, int rawPsfSize);
+float GetLensDiffLegacyReferenceFirstZeroRadiusCached(int pupilSize, int rawPsfSize);
 
 namespace {
 
@@ -118,10 +118,51 @@ float shiftedSpectrumCenterCoordinate(int size) {
     return (size & 1) == 0 ? static_cast<float>(size) * 0.5f : static_cast<float>(size - 1) * 0.5f;
 }
 
-int chooseRawPsfSize(int pupilSize, int maxKernelRadiusPx) {
+bool isEvenFiveSmooth(int value) {
+    if (value <= 0 || (value & 1) != 0) {
+        return false;
+    }
+    int v = value;
+    while ((v % 2) == 0) v /= 2;
+    while ((v % 3) == 0) v /= 3;
+    while ((v % 5) == 0) v /= 5;
+    return v == 1;
+}
+
+int nextEvenFiveSmoothAtLeast(int minimum) {
+    const int start = std::max(2, minimum);
+    for (int candidate = start + (start & 1); candidate <= 16384; candidate += 2) {
+        if (isEvenFiveSmooth(candidate)) {
+            return candidate;
+        }
+    }
+    return 16384;
+}
+
+int chooseRawPsfSizeDecoupled(int pupilSize) {
+    // 2.2x pupil-raster zero padding keeps the Airy core well sampled for
+    // bilinear kernel resampling while staying much cheaper than tying the
+    // raw grid to high kernel-radius authoring values. The result snaps to
+    // an even 5-smooth FFT length for fast mixed-radix plans.
+    constexpr double kRawPsfGridFactor = 2.2;
+    const int requested = std::max(static_cast<int>(std::ceil(pupilSize * kRawPsfGridFactor)), 512);
+    return clampValue(nextEvenFiveSmoothAtLeast(requested), 128, 16384);
+}
+
+int chooseLegacyRawPsfSize(int pupilSize, int maxKernelRadiusPx) {
     const int requested = std::max(pupilSize * 2, std::max(512, maxKernelRadiusPx * 4));
     return clampValue(requested, 128, 16384);
 }
+
+// Analytic first zero of the clear circular reference pupil (radius 0.86 in
+// the normalized +/-1 pupil coordinate). The intensity PSF first zero is
+// J1(x)=0 at x=3.83170597..., which maps to 1.4182208 * rawSize / pupilSize
+// raw pixels. Using this fixed nominal calibration decouples effective
+// diffraction scale from raw-grid padding and kernel support.
+constexpr double kLensDiffAiryFirstZeroJ1 = 3.8317059702075125;
+constexpr double kLensDiffReferencePupilRadiusNormalized = 0.86;
+constexpr double kLensDiffCircleFirstZeroPerRawOverPupil =
+    kLensDiffAiryFirstZeroJ1 / (2.0 * 3.14159265358979323846 * (0.5 * kLensDiffReferencePupilRadiusNormalized));
 
 LensDiffImageRect intersectRect(const LensDiffImageRect& a, const LensDiffImageRect& b) {
     LensDiffImageRect out {};
@@ -1766,9 +1807,10 @@ void populatePsfBankCacheFromRawPsf(const LensDiffParams& params,
                                     int pupilSize,
                                     const std::vector<float>& rawPsf,
                                     int rawPsfSize,
-                                    const std::vector<float>& referenceRawPsf,
+                                    const std::vector<float>& /*referenceRawPsf*/,
                                     LensDiffPsfBankCache& cache) {
-    const float referenceFirstZeroRadius = estimateFirstMinimumRadius(referenceRawPsf, rawPsfSize);
+    const float referenceFirstZeroRadius =
+        ResolveLensDiffReferenceFirstZeroRadius(params, pupilSize, rawPsfSize);
     const float scaleBase = static_cast<float>(std::max(1.0, ResolveLensDiffDiffractionScalePx(params))) /
                             std::max(1.0f, referenceFirstZeroRadius);
     const int maxSupportRadius = std::max(4, ResolveLensDiffMaxKernelRadiusPx(params));
@@ -1833,10 +1875,10 @@ void buildPsfBankGlobalOnly(const LensDiffParams& params, LensDiffPsfBankCache& 
 
     const int pupilSize = GetLensDiffEffectivePupilResolution(params.pupilResolution);
     const int maxKernelRadiusPx = std::max(4, ResolveLensDiffMaxKernelRadiusPx(params));
-    const int rawPsfSize = ChooseLensDiffRawPsfSize(
-        pupilSize, std::max(4, ResolveLensDiffReferenceKernelRadiusPx(params)));
+    const int rawPsfSize = ChooseLensDiffRawPsfSize(params);
     const std::vector<float> pupil = BuildLensDiffPupilAmplitudeForPsf(params);
-    const float referenceFirstZeroRadius = GetLensDiffReferenceFirstZeroRadiusCached(pupilSize, rawPsfSize);
+    const float referenceFirstZeroRadius =
+        ResolveLensDiffReferenceFirstZeroRadius(params, pupilSize, rawPsfSize);
     const float scaleBase = static_cast<float>(std::max(1.0, ResolveLensDiffDiffractionScalePx(params))) / referenceFirstZeroRadius;
 
     const std::vector<float> wavelengths = wavelengthsForMode(params.spectralMode);
@@ -1960,8 +2002,35 @@ int GetLensDiffEffectivePupilResolution(int requested) {
     return effectivePupilResolution(requested);
 }
 
-int ChooseLensDiffRawPsfSize(int pupilSize, int maxKernelRadiusPx) {
-    return chooseRawPsfSize(pupilSize, maxKernelRadiusPx);
+int ChooseLensDiffLegacyRawPsfSize(int pupilSize, int maxKernelRadiusPx) {
+    return chooseLegacyRawPsfSize(pupilSize, maxKernelRadiusPx);
+}
+
+int ChooseLensDiffRawPsfSize(const LensDiffParams& params) {
+    const int pupilSize = GetLensDiffEffectivePupilResolution(params.pupilResolution);
+    if (params.legacyPsfCalibration) {
+        return chooseLegacyRawPsfSize(
+            pupilSize, std::max(4, ResolveLensDiffReferenceKernelRadiusPx(params)));
+    }
+    return chooseRawPsfSizeDecoupled(pupilSize);
+}
+
+float GetLensDiffReferenceFirstZeroRadius(int pupilSize, int rawPsfSize) {
+    const int effectivePupil = effectivePupilResolution(pupilSize);
+    const int effectiveRaw = std::max(2, rawPsfSize);
+    return static_cast<float>(kLensDiffCircleFirstZeroPerRawOverPupil *
+                              static_cast<double>(effectiveRaw) /
+                              static_cast<double>(effectivePupil));
+}
+
+float ResolveLensDiffReferenceFirstZeroRadius(const LensDiffParams& params,
+                                              int pupilSize,
+                                              int rawPsfSize) {
+    if (params.legacyPsfCalibration) {
+        return GetLensDiffLegacyReferenceFirstZeroRadiusCached(
+            effectivePupilResolution(pupilSize), rawPsfSize);
+    }
+    return GetLensDiffReferenceFirstZeroRadius(pupilSize, rawPsfSize);
 }
 
 LensDiffPsfBankKey MakeLensDiffPsfBankKey(const LensDiffParams& params) {
@@ -1974,7 +2043,14 @@ LensDiffPsfBankKey MakeLensDiffPsfBankKey(const LensDiffParams& params) {
     key.vaneCount = params.apertureMode == LensDiffApertureMode::Custom ? 0 : params.vaneCount;
     key.pupilResolution = effectivePupilResolution(params.pupilResolution);
     key.frameShortSidePx = ResolveLensDiffOpticsShortSidePx(params);
-    key.maxKernelRadiusPx = params.maxKernelRadiusPx;
+    key.legacyPsfCalibration = params.legacyPsfCalibration;
+    // Canonicalize the kernel-defining quantities to resolved pixels so
+    // authoring percentages that map to the same kernel hit the same cache.
+    // Legacy calibration also depends on the reference-grid radius, so its
+    // original authoring percentage stays in the key.
+    key.maxKernelRadiusPx = params.legacyPsfCalibration
+        ? params.maxKernelRadiusPx
+        : static_cast<double>(std::max(4, ResolveLensDiffMaxKernelRadiusPx(params)));
     key.customAperturePath = params.apertureMode == LensDiffApertureMode::Custom ? params.customAperturePath : std::string();
     key.customApertureNormalize = params.apertureMode == LensDiffApertureMode::Custom ? params.customApertureNormalize : true;
     key.customApertureInvert = params.apertureMode == LensDiffApertureMode::Custom ? params.customApertureInvert : false;
@@ -1982,7 +2058,12 @@ LensDiffPsfBankKey MakeLensDiffPsfBankKey(const LensDiffParams& params) {
     key.rotationDeg = params.rotationDeg;
     key.centralObstruction = params.apertureMode == LensDiffApertureMode::Custom ? 0.0 : params.centralObstruction;
     key.vaneThickness = params.apertureMode == LensDiffApertureMode::Custom ? 0.0 : params.vaneThickness;
-    key.diffractionScalePx = params.diffractionScalePx;
+    // Resolved working diffraction scale: scaleBase * kernelRadiusScale,
+    // which is the kernel's scale factor denominator before the reference
+    // first-zero calibration value.
+    const double resolvedScale = ResolveLensDiffDiffractionScalePx(params) *
+                                 static_cast<double>(ResolveLensDiffKernelRadiusScale(params));
+    key.diffractionScalePx = resolvedScale;
     key.anisotropyEmphasis = params.anisotropyEmphasis;
     key.phaseDefocus = usePhase ? params.phaseDefocus : 0.0;
     key.phaseAstigmatism0 = usePhase ? params.phaseAstigmatism0 : 0.0;
@@ -2171,7 +2252,7 @@ std::shared_ptr<const std::vector<float>> GetLensDiffReferenceRawPsfCached(int p
     return referenceRawPsf;
 }
 
-float GetLensDiffReferenceFirstZeroRadiusCached(int pupilSize, int rawPsfSize) {
+float GetLensDiffLegacyReferenceFirstZeroRadiusCached(int pupilSize, int rawPsfSize) {
     static std::mutex radiusMutex;
     static std::map<std::pair<int, int>, float> radiusCache;
     const std::pair<int, int> key {pupilSize, rawPsfSize};

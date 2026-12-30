@@ -5827,7 +5827,10 @@ bool buildOpticalPrepAndRawPsfMetal(const LensDiffParams& params,
         dispatch2d(encoder, pipelines->extractShiftedIntensity, rawPsfSize, rawPsfSize);
         gpuRawPsfBuilt = true;
     } else {
-        if (!encodeBluestein2dFft(encoder, pipelines, spectrumA, spectrumB, spectrumC, rawPsfSize, error)) {
+        // 5-smooth non-power-of-two raw grids are fast in VkFFT; the legacy
+        // Bluestein path inflated them to the next power of two.
+        if (!lensDiffMetalVkFFTEncodeRect(commandBuffer, encoder, spectrumA,
+                                          rawPsfSize, rawPsfSize, 1, false, error)) {
             [encoder endEncoding];
             return false;
         }
@@ -6194,8 +6197,7 @@ bool buildPsfBankGlobalOnlyMetal(const LensDiffParams& params,
     }
 
     const int pupilSize = GetLensDiffEffectivePupilResolution(params.pupilResolution);
-    const int rawPsfSize = ChooseLensDiffRawPsfSize(
-        pupilSize, std::max(4, ResolveLensDiffReferenceKernelRadiusPx(params)));
+    const int rawPsfSize = ChooseLensDiffRawPsfSize(params);
     std::vector<float> pupil;
     std::vector<float> phaseWaves;
     id<MTLBuffer> rawPsfBuffer = nil;
@@ -6203,7 +6205,8 @@ bool buildPsfBankGlobalOnlyMetal(const LensDiffParams& params,
                                        &pupil, &phaseWaves, &rawPsfBuffer, error)) {
         return false;
     }
-    const float referenceFirstZeroRadius = GetLensDiffReferenceFirstZeroRadiusCached(pupilSize, rawPsfSize);
+    const float referenceFirstZeroRadius =
+        ResolveLensDiffReferenceFirstZeroRadius(params, pupilSize, rawPsfSize);
     const float scaleBase = static_cast<float>(std::max(1.0, ResolveLensDiffDiffractionScalePx(params))) / referenceFirstZeroRadius;
     const std::vector<float> wavelengths = GetLensDiffSpectralWavelengths(params.spectralMode);
 
