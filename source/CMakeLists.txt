@@ -77,23 +77,46 @@ if(CUDAToolkit_FOUND AND NOT APPLE)
      AND EXISTS "${CUDAToolkit_NVCC_EXECUTABLE}")
     set(CMAKE_CUDA_COMPILER "${CUDAToolkit_NVCC_EXECUTABLE}" CACHE FILEPATH "CUDA compiler" FORCE)
   endif()
+  if(WIN32 AND NOT CMAKE_CUDA_FLAGS MATCHES "(^| )--allow-unsupported-compiler( |$)")
+    set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} --allow-unsupported-compiler"
+      CACHE STRING "Flags used by the CUDA compiler during all build types." FORCE)
+  endif()
+  if((NOT DEFINED CMAKE_CUDA_ARCHITECTURES OR "${CMAKE_CUDA_ARCHITECTURES}" STREQUAL "")
+     AND "$ENV{CUDAARCHS}" STREQUAL "")
+    # Set architectures before enable_language(): otherwise CMake detects the
+    # compiler default (e.g. sm_52 on CUDA 11.5) and stores it in the cache
+    # before this block runs. Only request architectures understood by the
+    # detected toolkit; nvcc fails with "Unsupported gpu architecture" on
+    # older toolkits (Ubuntu 22.04's nvidia-cuda-toolkit 11.5 has no sm_89,
+    # and sm_86 requires CUDA 11.1+).
+    set(_LENSDIFF_CUDA_VERSION "${CUDAToolkit_VERSION}")
+    if(_LENSDIFF_CUDA_VERSION VERSION_LESS "11.0")
+      set(_LENSDIFF_CUDA_ARCHS 61 70 75)
+    elseif(_LENSDIFF_CUDA_VERSION VERSION_LESS "11.1")
+      set(_LENSDIFF_CUDA_ARCHS 61 75 80)
+    elseif(_LENSDIFF_CUDA_VERSION VERSION_LESS "11.8")
+      set(_LENSDIFF_CUDA_ARCHS 61 75 80 86)
+    elseif(_LENSDIFF_CUDA_VERSION VERSION_LESS "12.8")
+      set(_LENSDIFF_CUDA_ARCHS 61 75 80 86 89)
+    elseif(_LENSDIFF_CUDA_VERSION VERSION_LESS "13.0")
+      # CUDA 12.8+ adds Blackwell (sm_100/sm_120); CUDA 13 drops
+      # Maxwell/Pascal/Volta support.
+      set(_LENSDIFF_CUDA_ARCHS 61 75 80 86 89 100 120)
+    else()
+      # Include sm_100 (Blackwell) and sm_120 (RTX 50-series); without a
+      # native cubin for the device, nvcc falls back to PTX JIT from the
+      # highest listed arch, which costs a compile on first use.
+      set(_LENSDIFF_CUDA_ARCHS 75 80 86 89 100 120)
+    endif()
+    set(CMAKE_CUDA_ARCHITECTURES "${_LENSDIFF_CUDA_ARCHS}"
+      CACHE STRING "CUDA architectures" FORCE)
+  endif()
   check_language(CUDA)
 endif()
 if(CUDAToolkit_FOUND AND NOT APPLE AND CMAKE_CUDA_COMPILER)
   enable_language(CUDA)
   set(CMAKE_CUDA_STANDARD 17)
   set(CMAKE_CUDA_STANDARD_REQUIRED ON)
-  if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
-    if(DEFINED CUDAToolkit_VERSION AND CUDAToolkit_VERSION VERSION_LESS "13.0")
-      set(CMAKE_CUDA_ARCHITECTURES 61 75 80 86 89)
-    else()
-      set(CMAKE_CUDA_ARCHITECTURES 75 80 86 89)
-    endif()
-  endif()
-  if(WIN32 AND CMAKE_CUDA_FLAGS MATCHES "(^| )--allow-unsupported-compiler( |$)")
-  elseif(WIN32)
-    set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} --allow-unsupported-compiler")
-  endif()
   set(LENSDIFF_HAS_CUDA ON)
 endif()
 
@@ -149,9 +172,12 @@ if(LENSDIFF_HAS_CUDA)
     find_library(LENSDIFF_CUDA_DRIVER_LIBRARY NAMES cuda cuda.lib
       HINTS
         ${CUDAToolkit_LIBRARY_DIR}
+        "${CUDAToolkit_LIBRARY_DIR}/stubs"
         ${CUDAToolkit_LIBRARY_ROOT}
         "${CUDAToolkit_ROOT}/lib/x64"
-        "${CUDAToolkit_ROOT}/lib64")
+        "${CUDAToolkit_ROOT}/lib64"
+        "${CUDAToolkit_ROOT}/lib64/stubs"
+        "${CUDAToolkit_ROOT}/lib/stubs")
     if(LENSDIFF_CUDA_DRIVER_LIBRARY)
       target_link_libraries(${PLUGIN_BASENAME} PRIVATE ${LENSDIFF_CUDA_DRIVER_LIBRARY})
     endif()
@@ -202,7 +228,6 @@ if(APPLE)
   target_include_directories(${PLUGIN_BASENAME} SYSTEM PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/external/VkFFT/vkFFT
     ${CMAKE_CURRENT_SOURCE_DIR}/external/VkFFT/metal-cpp)
-  target_compile_definitions(${PLUGIN_BASENAME} PRIVATE VKFFT_BACKEND=5)
   target_link_libraries(${PLUGIN_BASENAME} PRIVATE
     "-framework Foundation"
     "-framework Metal"
@@ -214,9 +239,12 @@ if(APPLE)
   target_compile_options(${PLUGIN_BASENAME} PRIVATE
     $<$<COMPILE_LANGUAGE:OBJC>:-fobjc-arc>
     $<$<COMPILE_LANGUAGE:OBJCXX>:-fobjc-arc>)
+  # Scope the VkFFT backend selector to the Metal wrapper only. OpenCL (when
+  # present on macOS) compiles LensDiffOpenCLVkFFT.cpp with VKFFT_BACKEND=3.
   set_source_files_properties(
     src/metal/LensDiffMetalVkFFT.mm
     PROPERTIES
+      COMPILE_DEFINITIONS "VKFFT_BACKEND=5"
       COMPILE_OPTIONS "-Wno-deprecated-declarations;-Wno-deprecated")
 
   find_program(XCRUN_EXECUTABLE xcrun REQUIRED)

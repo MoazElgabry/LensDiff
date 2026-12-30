@@ -6,6 +6,8 @@
 #include <array>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -293,13 +295,34 @@ struct LensDiffPsfBankKey {
     }
 };
 
+// Fixed reference for the diffraction PSF shape. The PSF is defined
+// once at this short side (diffraction scale and raw-PSF grid), so its
+// angular content never depends on the output resolution.
 constexpr int kLensDiffResolutionAwareReferenceShortSidePx = 2160;
+// Floor for the resolution-aware working resolution: small frames and
+// previews still get an FHD-equivalent working grid, but FHD/UHD work
+// at their own resolution (no 2160 supersample, no up/down resampling).
+constexpr int kLensDiffResolutionAwareMinimumShortSidePx = 1080;
 
 inline int ResolveLensDiffFrameShortSidePx(const LensDiffParams& params) {
     return std::max(1, params.frameShortSidePx);
 }
 
+// Working short side: the resolution the effect is actually convolved
+// at. With resolution-aware on this is the frame's own resolution,
+// floored at FHD; otherwise it is exactly the frame.
 inline int ResolveLensDiffOpticsShortSidePx(const LensDiffParams& params) {
+    const int frameShortSide = ResolveLensDiffFrameShortSidePx(params);
+    if (!params.resolutionAware) {
+        return frameShortSide;
+    }
+    return std::max(frameShortSide, kLensDiffResolutionAwareMinimumShortSidePx);
+}
+
+// Reference short side for the PSF shape: fixed at 2160 when
+// resolution-aware, otherwise the frame (so non-aware behaviour is
+// unchanged from before).
+inline int ResolveLensDiffReferenceShortSidePx(const LensDiffParams& params) {
     return params.resolutionAware ? kLensDiffResolutionAwareReferenceShortSidePx
                                   : ResolveLensDiffFrameShortSidePx(params);
 }
@@ -313,14 +336,36 @@ inline double ResolveLensDiffAuthoringPercentToPixels(double percent, int frameS
     return std::max(0.0, percent) * 0.01 * static_cast<double>(std::max(1, frameShortSidePx));
 }
 
+// Diffraction scale is a property of the PSF shape, so it is always
+// resolved against the fixed reference short side.
 inline double ResolveLensDiffDiffractionScalePx(const LensDiffParams& params) {
-    return ResolveLensDiffAuthoringPercentToPixels(params.diffractionScalePx, ResolveLensDiffOpticsShortSidePx(params));
+    return ResolveLensDiffAuthoringPercentToPixels(params.diffractionScalePx,
+                                                   ResolveLensDiffReferenceShortSidePx(params));
 }
 
-inline int ResolveLensDiffMaxKernelRadiusPx(const LensDiffParams& params) {
+inline int ResolveLensDiffKernelRadiusPxAtShortSide(const LensDiffParams& params, int shortSidePx) {
     return std::max(0, static_cast<int>(std::ceil(
-                            ResolveLensDiffAuthoringPercentToPixels(params.maxKernelRadiusPx,
-                                                                   ResolveLensDiffOpticsShortSidePx(params)))));
+                            ResolveLensDiffAuthoringPercentToPixels(params.maxKernelRadiusPx, shortSidePx))));
+}
+
+// Kernel radius in working pixels: the same authoring percent, scaled
+// to the working resolution. The PSF resampler stretches the fixed
+// reference PSF by working/reference so the kernel covers the same
+// angular extent at the working sampling density.
+inline int ResolveLensDiffMaxKernelRadiusPx(const LensDiffParams& params) {
+    return ResolveLensDiffKernelRadiusPxAtShortSide(params, ResolveLensDiffOpticsShortSidePx(params));
+}
+
+inline int ResolveLensDiffReferenceKernelRadiusPx(const LensDiffParams& params) {
+    return ResolveLensDiffKernelRadiusPxAtShortSide(params, ResolveLensDiffReferenceShortSidePx(params));
+}
+
+// workingRadius / referenceRadius: multiply the reference scaleFactor
+// by this when resampling the raw PSF into a working-resolution kernel.
+inline float ResolveLensDiffKernelRadiusScale(const LensDiffParams& params) {
+    const int referenceRadius = std::max(1, ResolveLensDiffReferenceKernelRadiusPx(params));
+    const int workingRadius = std::max(1, ResolveLensDiffMaxKernelRadiusPx(params));
+    return static_cast<float>(workingRadius) / static_cast<float>(referenceRadius);
 }
 
 inline double ResolveLensDiffCreativeFringePx(const LensDiffParams& params) {
@@ -372,6 +417,11 @@ struct LensDiffFieldKey {
 struct LensDiffKernel {
     int size = 0;
     std::vector<float> values;
+    // Backend-private device-resident storage used by CUDA lazy host bins.
+    // When set, values may be empty; backendResidentHash matches the host
+    // sampledKernelValueHash() fingerprint of the finalized kernel.
+    std::shared_ptr<void> backendResident;
+    std::uint64_t backendResidentHash = 0;
 };
 
 struct LensDiffPsfBin {
@@ -395,6 +445,10 @@ struct LensDiffFieldZoneCache {
     std::vector<float> pupilDisplay;
     int phaseDisplaySize = 0;
     std::vector<float> phaseDisplay;
+    // Backend-private device-resident kernel state (CUDA lazy host bins).
+    // Other backends treat a cache with hostBinsDeferred as needing a rebuild.
+    std::uint64_t backendStateId = 0;
+    bool hostBinsDeferred = false;
 };
 
 struct LensDiffPsfBankCache {
@@ -413,4 +467,13 @@ struct LensDiffPsfBankCache {
     int staticDebugWidth = 0;
     int staticDebugHeight = 0;
     std::vector<float> staticDebugPixels;
+    // Set when a backend only populated bin.full (Physical look) and
+    // skipped the core/structure kernels. Other backends and Split/debug
+    // renders must treat the cache as invalid and rebuild.
+    bool trimmedCoreStructure = false;
+    // CUDA can keep finalized kernels device-resident and lazily
+    // materialize host values only for fallback paths. Other backends must
+    // rebuild when this is set.
+    std::uint64_t backendStateId = 0;
+    bool hostBinsDeferred = false;
 };

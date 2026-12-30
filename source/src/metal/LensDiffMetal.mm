@@ -20,6 +20,7 @@
 #include <complex>
 #include <cstring>
 #include <cstdint>
+#include <cstdlib>
 #include <filesystem>
 #include <limits>
 #include <memory>
@@ -35,20 +36,80 @@ using Complex = std::complex<float>;
 constexpr float kPi = 3.14159265358979323846f;
 constexpr float kMinimumSelectedCoreFloor = 0.2f;
 
-std::uint64_t hashKernelValues(const LensDiffKernel& kernel) {
-    const std::uint64_t offset = 1469598103934665603ull;
-    const std::uint64_t prime = 1099511628211ull;
-    std::uint64_t hash = offset;
-    for (float value : kernel.values) {
-        std::uint32_t bits = 0u;
-        static_assert(sizeof(bits) == sizeof(value), "float hash size mismatch");
-        std::memcpy(&bits, &value, sizeof(bits));
-        hash ^= static_cast<std::uint64_t>(bits);
-        hash *= prime;
+struct PaddedFftDims {
+    int paddedWidth = 0;
+    int paddedHeight = 0;
+    std::size_t paddedCount() const {
+        return static_cast<std::size_t>(paddedWidth) * static_cast<std::size_t>(paddedHeight);
     }
-    hash ^= static_cast<std::uint64_t>(kernel.size);
-    hash *= prime;
+    std::string key() const {
+        return std::to_string(paddedWidth) + "x" + std::to_string(paddedHeight);
+    }
+};
+
+std::uint64_t hashKernelValues(const LensDiffKernel& kernel) {
+    // Sample across the whole array (up to 16K values): hashing every
+    // value of a 2049x2049 Fogy kernel on every frame cost noticeable
+    // host time, while head/tail-only sampling collides because tapered
+    // borders are zero.
+    const std::uint64_t prime = 1099511628211ull;
+    std::uint64_t hash = 1469598103934665603ull;
+    const auto mix = [&hash, prime](std::uint64_t value) {
+        hash ^= value;
+        hash *= prime;
+    };
+    const std::size_t count = kernel.values.size();
+    mix(static_cast<std::uint64_t>(count));
+    mix(static_cast<std::uint64_t>(static_cast<std::uint32_t>(kernel.size)));
+    if (count == 0) {
+        return hash;
+    }
+    constexpr std::size_t kMaxSamples = 16384U;
+    const std::size_t stride = std::max<std::size_t>(1U, count / kMaxSamples);
+    for (std::size_t i = 0; i < count; i += stride) {
+        std::uint32_t bits = 0u;
+        const float value = kernel.values[i];
+        std::memcpy(&bits, &value, sizeof(bits));
+        mix(static_cast<std::uint64_t>(bits));
+    }
+    std::uint32_t tailBits = 0u;
+    const float tail = kernel.values[count - 1U];
+    std::memcpy(&tailBits, &tail, sizeof(tailBits));
+    mix(static_cast<std::uint64_t>(tailBits));
     return hash;
+}
+
+struct MetalCacheBudgetSetting {
+    std::size_t bytes = 0;
+    bool explicitValue = false;
+};
+
+MetalCacheBudgetSetting parseMetalCacheBudgetSetting(const char* envName, std::size_t defaultBytes) {
+    if (const char* env = std::getenv(envName); env != nullptr && *env != '\0') {
+        const long long parsed = std::atoll(env);
+        if (parsed > 0) {
+            return {static_cast<std::size_t>(parsed) * 1024ull * 1024ull, true};
+        }
+    }
+    return {defaultBytes, false};
+}
+
+// Keep persistent Metal caches within one third of the device's
+// recommended working set when no explicit override is requested, matching
+// the CUDA/OpenCL constrained-memory behavior.
+std::size_t metalAutoCapCacheBudget(id<MTLDevice> device,
+                                    const MetalCacheBudgetSetting& setting,
+                                    std::size_t floorBytes) {
+    if (setting.explicitValue || device == nil) {
+        return setting.bytes;
+    }
+    const std::size_t recommendedBytes =
+        static_cast<std::size_t>([device recommendedMaxWorkingSetSize]);
+    if (recommendedBytes == 0) {
+        return setting.bytes;
+    }
+    const std::size_t cap = std::max(floorBytes, recommendedBytes / 3U);
+    return std::min(setting.bytes, cap);
 }
 
 struct PersistentMetalKernelSpectrum {
@@ -59,18 +120,180 @@ struct PersistentMetalKernelSpectrum {
 std::mutex gPersistentMetalKernelSpectrumMutex;
 std::unordered_map<std::string, std::shared_ptr<PersistentMetalKernelSpectrum>> gPersistentMetalKernelSpectra;
 std::size_t gPersistentMetalKernelSpectrumBytes = 0;
-constexpr std::size_t kPersistentMetalKernelSpectrumBudgetBytes = 4ull * 1024ull * 1024ull * 1024ull;
+constexpr std::size_t kPersistentMetalKernelSpectrumBudgetBytes = 2ull * 1024ull * 1024ull * 1024ull;
 
-std::string metalKernelSpectrumCacheKey(const LensDiffKernel& kernel, int paddedSize) {
-    return std::to_string(paddedSize) + ":" + std::to_string(kernel.size) + ":" +
+std::size_t persistentMetalKernelSpectrumBudgetBytes(id<MTLDevice> device) {
+    static const MetalCacheBudgetSetting setting = parseMetalCacheBudgetSetting(
+        "LENSDIFF_METAL_KERNEL_SPECTRUM_CACHE_MB",
+        kPersistentMetalKernelSpectrumBudgetBytes);
+    return metalAutoCapCacheBudget(device, setting, 512ull * 1024ull * 1024ull);
+}
+
+std::string metalKernelSpectrumCacheKey(const LensDiffKernel& kernel, const PaddedFftDims& dims) {
+    return dims.key() + ":" + std::to_string(kernel.size) + ":" +
            std::to_string(hashKernelValues(kernel));
 }
 
 std::string persistentMetalKernelSpectrumCacheKey(id<MTLDevice> device,
                                                   const LensDiffKernel& kernel,
-                                                  int paddedSize) {
+                                                  const PaddedFftDims& dims) {
     return std::to_string(reinterpret_cast<std::uintptr_t>(device)) + ":" +
-           metalKernelSpectrumCacheKey(kernel, paddedSize);
+           metalKernelSpectrumCacheKey(kernel, dims);
+}
+
+// Persistent source spectra across frames, keyed by padded dims + kind.
+// A hit requires the same source buffer pointer and a matching
+// sampled-content fingerprint, so a host-reused buffer holding a new
+// frame recomputes instead of going stale. Shared-storage buffers are
+// CPU-readable, so the fingerprint samples contents directly.
+struct PersistentMetalSourceSpectrum {
+    id<MTLBuffer> spectrum = nil;
+    std::uintptr_t sourcePtr = 0;
+    std::uint64_t fingerprint = 0;
+    std::size_t bytes = 0;
+    std::uint64_t stamp = 0;
+};
+std::mutex gPersistentMetalSourceSpectrumMutex;
+std::unordered_map<std::string, PersistentMetalSourceSpectrum> gPersistentMetalSourceSpectra;
+std::size_t gPersistentMetalSourceSpectrumBytes = 0;
+std::uint64_t gPersistentMetalSourceSpectrumStamp = 0;
+constexpr std::size_t kPersistentMetalSourceSpectrumBudgetBytes =
+    1536ull * 1024ull * 1024ull;
+std::mutex gPersistentMetalR2CKernelSpectrumMutex;
+std::unordered_map<std::string, std::shared_ptr<PersistentMetalKernelSpectrum>> gPersistentMetalR2CKernelSpectra;
+std::unordered_map<std::string, std::uint64_t> gPersistentMetalR2CKernelSpectrumStamps;
+std::size_t gPersistentMetalR2CKernelSpectrumBytes = 0;
+std::uint64_t gPersistentMetalR2CKernelSpectrumStamp = 0;
+// Keep a full 9-zone x 5-bin field render resident at 4K (~2.25 GiB of
+// half-width spectra); a smaller cap thrashes the LRU and rebuilds every
+// kernel FFT each frame. Still bounded to avoid growth across parameter
+// sweeps.
+constexpr std::size_t kPersistentMetalR2CKernelSpectrumBudgetBytes =
+    3072ull * 1024ull * 1024ull;
+
+std::size_t persistentMetalSourceSpectrumBudgetBytes(id<MTLDevice> device) {
+    static const MetalCacheBudgetSetting setting = parseMetalCacheBudgetSetting(
+        "LENSDIFF_METAL_SOURCE_SPECTRUM_CACHE_MB",
+        kPersistentMetalSourceSpectrumBudgetBytes);
+    return metalAutoCapCacheBudget(device, setting, 512ull * 1024ull * 1024ull);
+}
+
+std::size_t persistentMetalR2CKernelSpectrumBudgetBytes(id<MTLDevice> device) {
+    static const MetalCacheBudgetSetting setting = parseMetalCacheBudgetSetting(
+        "LENSDIFF_METAL_R2C_KERNEL_SPECTRUM_CACHE_MB",
+        kPersistentMetalR2CKernelSpectrumBudgetBytes);
+    return metalAutoCapCacheBudget(device, setting, 512ull * 1024ull * 1024ull);
+}
+
+std::uint64_t fingerprintRgbaBuffer(id<MTLBuffer> buffer, int width, int height) {
+    if (buffer == nil || width <= 0 || height <= 0) {
+        return 0;
+    }
+    const float4* pixels = static_cast<const float4*>(buffer.contents);
+    std::uint64_t hash = 1469598103934665603ull;
+    const std::size_t pixelCount =
+        static_cast<std::size_t>(width) * static_cast<std::size_t>(height);
+    for (std::size_t index = 0; index < pixelCount; ++index) {
+        const float4 pixel = pixels[index];
+        for (int channel = 0; channel < 3; ++channel) {
+            std::uint32_t bits = 0;
+            const float value = channel == 0 ? pixel.x : (channel == 1 ? pixel.y : pixel.z);
+            std::memcpy(&bits, &value, sizeof(bits));
+            hash ^= static_cast<std::uint64_t>(bits);
+            hash *= 1099511628211ull;
+        }
+    }
+    return hash;
+}
+
+std::uint64_t fingerprintScalarBuffer(id<MTLBuffer> buffer, int width, int height) {
+    if (buffer == nil || width <= 0 || height <= 0) {
+        return 0;
+    }
+    const float* values = static_cast<const float*>(buffer.contents);
+    std::uint64_t hash = 1469598103934665603ull;
+    const std::size_t valueCount =
+        static_cast<std::size_t>(width) * static_cast<std::size_t>(height);
+    for (std::size_t index = 0; index < valueCount; ++index) {
+        std::uint32_t bits = 0;
+        std::memcpy(&bits, &values[index], sizeof(bits));
+        hash ^= static_cast<std::uint64_t>(bits);
+        hash *= 1099511628211ull;
+    }
+    return hash;
+}
+
+bool loadPersistentMetalSourceSpectrum(id<MTLDevice> device,
+                                       const std::string& key,
+                                       id<MTLBuffer> source,
+                                       std::uint64_t fingerprint,
+                                       id<MTLBuffer>* outSpectrum) {
+    if (device == nil || outSpectrum == nullptr || fingerprint == 0 ||
+        source == nil) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(gPersistentMetalSourceSpectrumMutex);
+    auto persistent = gPersistentMetalSourceSpectra.find(key);
+    if (persistent == gPersistentMetalSourceSpectra.end() ||
+        persistent->second.spectrum == nil ||
+        persistent->second.sourcePtr != reinterpret_cast<std::uintptr_t>(source) ||
+        persistent->second.fingerprint != fingerprint) {
+        return false;
+    }
+    persistent->second.stamp = ++gPersistentMetalSourceSpectrumStamp;
+    *outSpectrum = persistent->second.spectrum;
+    return true;
+}
+
+void storePersistentMetalSourceSpectrum(id<MTLDevice> device,
+                                        const std::string& key,
+                                        id<MTLBuffer> source,
+                                        id<MTLBuffer> spectrum,
+                                        std::uint64_t fingerprint) {
+    if (device == nil || spectrum == nil) {
+        return;
+    }
+    const std::size_t bytes = static_cast<std::size_t>([spectrum length]);
+    if (bytes == 0) {
+        return;
+    }
+    const std::size_t budget = persistentMetalSourceSpectrumBudgetBytes(device);
+    std::lock_guard<std::mutex> lock(gPersistentMetalSourceSpectrumMutex);
+    auto existing = gPersistentMetalSourceSpectra.find(key);
+    if (existing != gPersistentMetalSourceSpectra.end()) {
+        gPersistentMetalSourceSpectrumBytes -= existing->second.bytes;
+        gPersistentMetalSourceSpectra.erase(existing);
+    }
+    while (!gPersistentMetalSourceSpectra.empty() &&
+           gPersistentMetalSourceSpectrumBytes + bytes > budget) {
+        auto oldest = gPersistentMetalSourceSpectra.end();
+        for (auto it = gPersistentMetalSourceSpectra.begin();
+             it != gPersistentMetalSourceSpectra.end(); ++it) {
+            if (oldest == gPersistentMetalSourceSpectra.end() ||
+                it->second.stamp < oldest->second.stamp) {
+                oldest = it;
+            }
+        }
+        if (oldest == gPersistentMetalSourceSpectra.end()) {
+            break;
+        }
+        gPersistentMetalSourceSpectrumBytes -= oldest->second.bytes;
+        gPersistentMetalSourceSpectra.erase(oldest);
+    }
+    if (gPersistentMetalSourceSpectrumBytes + bytes > budget) {
+        // Do not retain a single spectrum larger than the budget; the
+        // caller's render-local strong reference keeps it alive for the
+        // current frame.
+        return;
+    }
+    PersistentMetalSourceSpectrum entry {};
+    entry.spectrum = spectrum;
+    entry.sourcePtr = reinterpret_cast<std::uintptr_t>(source);
+    entry.fingerprint = fingerprint;
+    entry.bytes = bytes;
+    entry.stamp = ++gPersistentMetalSourceSpectrumStamp;
+    gPersistentMetalSourceSpectrumBytes += bytes;
+    gPersistentMetalSourceSpectra.emplace(key, entry);
 }
 
 template <typename T>
@@ -102,6 +325,29 @@ int nextPowerOfTwo(int value) {
     return out;
 }
 
+// Smallest 5-smooth size (>= value) with prime factors only 2, 3 and 5.
+// VkFFT handles these with native radix stages (no Bluestein fallback).
+// The previous square power-of-two rule wasted up to 2x per dimension:
+// at 1920x1080 with a 129-tap kernel it forced 4096x4096 instead of
+// 2304x1458. Padding must stay >= width + kernel - 1 for linear
+// (non-circular) convolution, which this preserves per dimension.
+int nextFastFourierSize(int value) {
+    if (value <= 1) {
+        return 1;
+    }
+    auto isFiveSmooth = [](int n) {
+        while (n % 2 == 0) n /= 2;
+        while (n % 3 == 0) n /= 3;
+        while (n % 5 == 0) n /= 5;
+        return n == 1;
+    };
+    for (int n = value;; ++n) {
+        if (isFiveSmooth(n)) {
+            return n;
+        }
+    }
+}
+
 LensDiffKernel buildGaussianKernelHost(float radiusPx) {
     const int radius = std::max(1, static_cast<int>(std::ceil(std::max(0.5f, radiusPx))));
     LensDiffKernel kernel {};
@@ -119,6 +365,29 @@ LensDiffKernel buildGaussianKernelHost(float radiusPx) {
     if (sum > 0.0f) {
         const float invSum = 1.0f / sum;
         for (float& value : kernel.values) {
+            value *= invSum;
+        }
+    }
+    return kernel;
+}
+
+// 1D counterpart of buildGaussianKernelHost: same sigma rule and
+// truncation radius, normalized on its own. The product of the two
+// passes equals the normalized 2D kernel, so a separable blur
+// reproduces the FFT scatter convolution apart from float rounding.
+std::vector<float> buildGaussian1DHost(float radiusPx) {
+    const int radius = std::max(1, static_cast<int>(std::ceil(std::max(0.5f, radiusPx))));
+    std::vector<float> kernel(static_cast<std::size_t>(radius) * 2U + 1U, 0.0f);
+    const float sigma = std::max(0.5f, radiusPx * 0.5f);
+    float sum = 0.0f;
+    for (int offset = -radius; offset <= radius; ++offset) {
+        const float value = std::exp(-(static_cast<float>(offset * offset) / (2.0f * sigma * sigma)));
+        kernel[static_cast<std::size_t>(offset + radius)] = value;
+        sum += value;
+    }
+    if (sum > 0.0f) {
+        const float invSum = 1.0f / sum;
+        for (float& value : kernel) {
             value *= invSum;
         }
     }
@@ -485,11 +754,25 @@ struct ResampleParamsGpu {
 struct FftImageParamsGpu {
     int width = 0;
     int height = 0;
-    int paddedSize = 0;
+    int paddedWidth = 0;
+    int paddedHeight = 0;
     int batchStride = 0;
     int batchCount = 0;
     int channelIndex = 0;
     int kernelSize = 0;
+};
+
+// VkFFT R2C rows use a float stride of paddedWidth + 2 (half-width
+// complex rows). halfWidth is paddedWidth / 2 + 1.
+struct R2CParamsGpu {
+    int width = 0;
+    int height = 0;
+    int paddedWidth = 0;
+    int paddedHeight = 0;
+    int rowStrideFloats = 0;
+    int halfWidth = 0;
+    int kernelSize = 0;
+    float scale = 0.0f;
 };
 
 struct ConvolutionParamsGpu {
@@ -523,12 +806,89 @@ struct SpectralMapParamsGpu {
     float styleMatrix[kLensDiffMaxSpectralBins * 3] = {0.0f};
 };
 
+// Fused R2C extract+map: maps the clamped frame region straight out of
+// the padded work stack (slice-major) into RGBA in one pass.
+struct SpectralR2CMapParamsGpu {
+    int width = 0;
+    int height = 0;
+    int binCount = 1;
+    int activeBins = 1;
+    int chromaticAffectsLuma = 0;
+    int rowStrideFloats = 0;
+    int sliceStrideFloats = 0;
+    int pad = 0;
+    float scale = 1.0f;
+    float spectrumForce = 0.0f;
+    float spectrumSaturation = 1.0f;
+    float naturalMatrix[kLensDiffMaxSpectralBins * 3] = {0.0f};
+    float styleMatrix[kLensDiffMaxSpectralBins * 3] = {0.0f};
+};
+
+// Fused Split R2C map + shoulder + combine + weighted accumulate.
+struct SpectralR2CSplitParamsGpu {
+    int width = 0;
+    int height = 0;
+    int binCount = 1;
+    int activeBins = 1;
+    int chromaticAffectsLuma = 0;
+    int rowStrideFloats = 0;
+    int sliceStrideFloats = 0;
+    int zoneX = 0;
+    int zoneY = 0;
+    int regionX = 0;
+    int regionY = 0;
+    int regionWidth = 0;
+    int regionHeight = 0;
+    float scale = 1.0f;
+    float spectrumForce = 0.0f;
+    float spectrumSaturation = 1.0f;
+    float coreShoulder = 0.0f;
+    float structureShoulder = 0.0f;
+    float coreGain = 1.0f;
+    float structureGain = 1.0f;
+    int writeCore = 1;
+    int writeStructure = 1;
+    float naturalMatrix[kLensDiffMaxSpectralBins * 3] = {0.0f};
+    float styleMatrix[kLensDiffMaxSpectralBins * 3] = {0.0f};
+};
+
+struct ScatterParamsGpu {
+    int width = 0;
+    int height = 0;
+    int radius = 0;
+    int useBase = 0;
+    float blendGain = 0.0f;
+};
+
+struct RgbR2CParamsGpu {
+    int width = 0;
+    int height = 0;
+    int paddedWidth = 0;
+    int paddedHeight = 0;
+    int rowStrideFloats = 0;
+    int sliceStrideFloats = 0;
+    float scale = 1.0f;
+    float shoulder = 0.0f;
+};
+
 struct CompositeParamsGpu {
     int width = 0;
     int height = 0;
     float effectGain = 1.0f;
     float coreCompensation = 1.0f;
     float maxRedistributedSubtractScale = 0.0f;
+    float preserveScale = 1.0f;
+};
+
+struct CompositePackedParamsGpu {
+    int width = 0;
+    int height = 0;
+    float effectGain = 1.0f;
+    float coreCompensation = 1.0f;
+    float maxRedistributedSubtractScale = 0.0f;
+    float preserveScale = 1.0f;
+    int inputTransfer = 0;
+    int pad = 0;
 };
 
 struct ScaleParamsGpu {
@@ -549,6 +909,7 @@ struct FringeParamsGpu {
     int width = 0;
     int height = 0;
     float fringeAmount = 0.0f;
+    int writePreview = 0;
 };
 
 struct OutputParamsGpu {
@@ -577,6 +938,10 @@ struct ReductionParamsGpu {
 
 struct ScalarReduceParamsGpu {
     int count = 0;
+};
+
+struct HashParamsGpu {
+    uint32_t valueCount = 0;
 };
 
 struct DynamicScaleParamsGpu {
@@ -735,6 +1100,7 @@ struct PipelineBundle {
     id<MTLComputePipelineState> decodeSource = nil;
     id<MTLComputePipelineState> prepare = nil;
     id<MTLComputePipelineState> prepareFromLinear = nil;
+    id<MTLComputePipelineState> decodeAndPrepare = nil;
     id<MTLComputePipelineState> convolveRgb = nil;
     id<MTLComputePipelineState> convolveScalar = nil;
     id<MTLComputePipelineState> padPlaneToComplex = nil;
@@ -744,8 +1110,17 @@ struct PipelineBundle {
     id<MTLComputePipelineState> multiplyComplex = nil;
     id<MTLComputePipelineState> multiplyComplexBroadcast = nil;
     id<MTLComputePipelineState> multiplyComplexPairsStack = nil;
+    id<MTLComputePipelineState> multiplySharedDriverStack = nil;
     id<MTLComputePipelineState> replicateComplexStack = nil;
     id<MTLComputePipelineState> extractRealPlane = nil;
+    id<MTLComputePipelineState> padPlaneToRealStride = nil;
+    id<MTLComputePipelineState> padRgbToRealStrideStack = nil;
+    id<MTLComputePipelineState> scatterKernelToRealStride = nil;
+    id<MTLComputePipelineState> multiplySharedKernelOverStack = nil;
+    id<MTLComputePipelineState> extractClampRgbR2CStack = nil;
+    id<MTLComputePipelineState> repackHalfSpectrum = nil;
+    id<MTLComputePipelineState> unrepackHalfSpectrum = nil;
+    id<MTLComputePipelineState> extractClampR2CPlane = nil;
     id<MTLComputePipelineState> packPlanesToRgba = nil;
     id<MTLComputePipelineState> packPlaneTripletsToRgbaStack = nil;
     id<MTLComputePipelineState> applyShoulder = nil;
@@ -754,13 +1129,20 @@ struct PipelineBundle {
     id<MTLComputePipelineState> combineStack = nil;
     id<MTLComputePipelineState> mapSpectral = nil;
     id<MTLComputePipelineState> mapSpectralStack = nil;
+    id<MTLComputePipelineState> mapSpectralR2CStack = nil;
+    id<MTLComputePipelineState> mapSpectralR2CSplitAccumulate = nil;
     id<MTLComputePipelineState> composite = nil;
+    id<MTLComputePipelineState> compositeToPacked = nil;
     id<MTLComputePipelineState> scaleRgb = nil;
     id<MTLComputePipelineState> scaleScalar = nil;
     id<MTLComputePipelineState> accumulateWeighted = nil;
     id<MTLComputePipelineState> accumulateWeightedRgbStack = nil;
     id<MTLComputePipelineState> accumulateWeightedPlanesStack = nil;
     id<MTLComputePipelineState> creativeFringe = nil;
+    id<MTLComputePipelineState> scatterHorizontal = nil;
+    id<MTLComputePipelineState> scatterVertical = nil;
+    id<MTLComputePipelineState> scatterHorizontalWide = nil;
+    id<MTLComputePipelineState> scatterVerticalWide = nil;
     id<MTLComputePipelineState> packGray = nil;
     id<MTLComputePipelineState> packRgb = nil;
     id<MTLComputePipelineState> resampleRgba = nil;
@@ -777,30 +1159,35 @@ struct PipelineBundle {
     id<MTLComputePipelineState> positiveResidual = nil;
     id<MTLComputePipelineState> ringEnergyPeak = nil;
     id<MTLComputePipelineState> cropKernel = nil;
+    id<MTLComputePipelineState> hashBuffer = nil;
 };
 
-bool encodeSquareForwardFft(id<MTLCommandBuffer> commandBuffer,
-                            id<MTLComputeCommandEncoder> encoder,
-                            id<MTLBuffer> spectrum,
-                            int size,
-                            std::string* error);
-bool encodeSquareInverseFft(id<MTLCommandBuffer> commandBuffer,
-                            id<MTLComputeCommandEncoder> encoder,
-                            id<MTLBuffer> spectrum,
-                            int size,
-                            std::string* error);
-bool encodeSquareForwardFftStack(id<MTLCommandBuffer> commandBuffer,
-                                 id<MTLComputeCommandEncoder> encoder,
-                                 id<MTLBuffer> spectrum,
-                                 int size,
-                                 int imageCount,
-                                 std::string* error);
-bool encodeSquareInverseFftStack(id<MTLCommandBuffer> commandBuffer,
-                                 id<MTLComputeCommandEncoder> encoder,
-                                 id<MTLBuffer> spectrum,
-                                 int size,
-                                 int imageCount,
-                                 std::string* error);
+bool encodeForwardFft(id<MTLCommandBuffer> commandBuffer,
+                      id<MTLComputeCommandEncoder> encoder,
+                      id<MTLBuffer> spectrum,
+                      int paddedWidth,
+                      int paddedHeight,
+                      std::string* error);
+bool encodeInverseFft(id<MTLCommandBuffer> commandBuffer,
+                      id<MTLComputeCommandEncoder> encoder,
+                      id<MTLBuffer> spectrum,
+                      int paddedWidth,
+                      int paddedHeight,
+                      std::string* error);
+bool encodeForwardFftStack(id<MTLCommandBuffer> commandBuffer,
+                           id<MTLComputeCommandEncoder> encoder,
+                           id<MTLBuffer> spectrum,
+                           int paddedWidth,
+                           int paddedHeight,
+                           int imageCount,
+                           std::string* error);
+bool encodeInverseFftStack(id<MTLCommandBuffer> commandBuffer,
+                           id<MTLComputeCommandEncoder> encoder,
+                           id<MTLBuffer> spectrum,
+                           int paddedWidth,
+                           int paddedHeight,
+                           int imageCount,
+                           std::string* error);
 
 std::mutex gPipelineMutex;
 std::shared_ptr<PipelineBundle> gPipelinesPtr;
@@ -843,11 +1230,23 @@ struct ResampleParamsGpu {
 struct FftImageParamsGpu {
     int width;
     int height;
-    int paddedSize;
+    int paddedWidth;
+    int paddedHeight;
     int batchStride;
     int batchCount;
     int channelIndex;
     int kernelSize;
+};
+
+struct R2CParamsGpu {
+    int width;
+    int height;
+    int paddedWidth;
+    int paddedHeight;
+    int rowStrideFloats;
+    int halfWidth;
+    int kernelSize;
+    float scale;
 };
 
 struct ConvolutionParamsGpu {
@@ -877,8 +1276,70 @@ struct SpectralMapParamsGpu {
     int chromaticAffectsLuma;
     float spectrumForce;
     float spectrumSaturation;
-    float naturalMatrix[15];
-    float styleMatrix[15];
+    float naturalMatrix[LENSDIFF_MAX_SPECTRAL_BINS * 3];
+    float styleMatrix[LENSDIFF_MAX_SPECTRAL_BINS * 3];
+};
+
+struct SpectralR2CMapParamsGpu {
+    int width;
+    int height;
+    int binCount;
+    int activeBins;
+    int chromaticAffectsLuma;
+    int rowStrideFloats;
+    int sliceStrideFloats;
+    int pad;
+    float scale;
+    float spectrumForce;
+    float spectrumSaturation;
+    float naturalMatrix[LENSDIFF_MAX_SPECTRAL_BINS * 3];
+    float styleMatrix[LENSDIFF_MAX_SPECTRAL_BINS * 3];
+};
+
+struct SpectralR2CSplitParamsGpu {
+    int width;
+    int height;
+    int binCount;
+    int activeBins;
+    int chromaticAffectsLuma;
+    int rowStrideFloats;
+    int sliceStrideFloats;
+    int zoneX;
+    int zoneY;
+    int regionX;
+    int regionY;
+    int regionWidth;
+    int regionHeight;
+    float scale;
+    float spectrumForce;
+    float spectrumSaturation;
+    float coreShoulder;
+    float structureShoulder;
+    float coreGain;
+    float structureGain;
+    int writeCore;
+    int writeStructure;
+    float naturalMatrix[LENSDIFF_MAX_SPECTRAL_BINS * 3];
+    float styleMatrix[LENSDIFF_MAX_SPECTRAL_BINS * 3];
+};
+
+struct ScatterParamsGpu {
+    int width;
+    int height;
+    int radius;
+    int useBase;
+    float blendGain;
+};
+
+struct RgbR2CParamsGpu {
+    int width;
+    int height;
+    int paddedWidth;
+    int paddedHeight;
+    int rowStrideFloats;
+    int sliceStrideFloats;
+    float scale;
+    float shoulder;
 };
 
 struct CompositeParamsGpu {
@@ -887,6 +1348,18 @@ struct CompositeParamsGpu {
     float effectGain;
     float coreCompensation;
     float maxRedistributedSubtractScale;
+    float preserveScale;
+};
+
+struct CompositePackedParamsGpu {
+    int width;
+    int height;
+    float effectGain;
+    float coreCompensation;
+    float maxRedistributedSubtractScale;
+    float preserveScale;
+    int inputTransfer;
+    int pad;
 };
 
 struct ScaleParamsGpu {
@@ -907,6 +1380,7 @@ struct FringeParamsGpu {
     int width;
     int height;
     float fringeAmount;
+    int writePreview;
 };
 
 struct OutputParamsGpu {
@@ -1686,13 +2160,13 @@ kernel void lensDiffTransposeComplexStackKernel(device const float2* src [[buffe
                                                 device float2* dst [[buffer(1)]],
                                                 constant FftImageParamsGpu& params [[buffer(2)]],
                                                 uint2 gid [[thread_position_in_grid]]) {
-    if (int(gid.x) >= params.paddedSize || int(gid.y) >= params.paddedSize * params.batchCount) {
+    if (int(gid.x) >= params.paddedWidth || int(gid.y) >= params.paddedHeight * params.batchCount) {
         return;
     }
-    const int batchIndex = int(gid.y) / params.paddedSize;
-    const int localY = int(gid.y) - batchIndex * params.paddedSize;
-    const uint srcIndex = uint(batchIndex * params.batchStride + localY * params.paddedSize + int(gid.x));
-    const uint dstIndex = uint(batchIndex * params.batchStride + int(gid.x) * params.paddedSize + localY);
+    const int batchIndex = int(gid.y) / params.paddedHeight;
+    const int localY = int(gid.y) - batchIndex * params.paddedHeight;
+    const uint srcIndex = uint(batchIndex * params.batchStride + localY * params.paddedWidth + int(gid.x));
+    const uint dstIndex = uint(batchIndex * params.batchStride + int(gid.x) * params.paddedHeight + localY);
     dst[dstIndex] = src[srcIndex];
 }
 
@@ -1930,14 +2404,58 @@ kernel void lensDiffPrepareKernel(device const float* src [[buffer(0)]],
     driver[index] = signal * m;
 }
 
+// Fused decodeSource + prepareFromLinear for the native (non-resampled)
+// working resolution: one read of the packed source writes the decoded
+// linear image, the redistributed RGB, the scalar driver and the mask.
+kernel void lensDiffDecodeAndPrepareKernel(device const float* src [[buffer(0)]],
+                                           device float4* linearSrc [[buffer(1)]],
+                                           device float4* redistributed [[buffer(2)]],
+                                           device float* driver [[buffer(3)]],
+                                           device float* mask [[buffer(4)]],
+                                           constant DecodeParamsGpu& decodeParams [[buffer(5)]],
+                                           constant PrepareParamsGpu& params [[buffer(6)]],
+                                           uint2 gid [[thread_position_in_grid]]) {
+    if (int(gid.x) >= params.width || int(gid.y) >= params.height) {
+        return;
+    }
+    const uint index = gid.y * uint(params.width) + gid.x;
+    const float4 raw = loadSourcePixel(src, decodeParams.srcRowFloats, decodeParams.srcWidth, decodeParams.srcHeight,
+                                       int(gid.x), int(gid.y));
+    const float3 linear = float3(decodeChannel(raw.x, decodeParams.inputTransfer),
+                                 decodeChannel(raw.y, decodeParams.inputTransfer),
+                                 decodeChannel(raw.z, decodeParams.inputTransfer));
+    linearSrc[index] = float4(linear, raw.w);
+
+    const float signal = params.extractionMode == 1 ? safeLuma(linear) : max(max(linear.x, linear.y), linear.z);
+    float gate = 0.0f;
+    if (signal > 0.0f) {
+        const float stops = log2(max(signal, 1e-6f) / kGray18);
+        const float edge0 = params.threshold - params.softnessStops * 0.5f;
+        const float edge1 = params.threshold + params.softnessStops * 0.5f;
+        const float t = saturateSafe((stops - edge0) / max(edge1 - edge0, 1e-4f));
+        gate = t * t * (3.0f - 2.0f * t);
+    }
+
+    const float thresholdLinear = kGray18 * exp2(params.threshold);
+    const float maxRgb = max(max(linear.x, linear.y), linear.z);
+    const float pointBoost = 1.0f + params.pointEmphasis * max(0.0f, maxRgb / max(thresholdLinear, 1e-4f) - 1.0f);
+    const float finalMask = saturateSafe(gate * pointBoost);
+    const float redistributionScale = 1.0f - clamp(params.corePreserve, 0.0f, 1.0f);
+    const float m = finalMask * redistributionScale;
+
+    mask[index] = finalMask;
+    redistributed[index] = float4(linear * m, raw.w);
+    driver[index] = signal * m;
+}
+
 kernel void lensDiffPadPlaneToComplexKernel(device const float* src [[buffer(0)]],
                                             device float2* dst [[buffer(1)]],
                                             constant FftImageParamsGpu& params [[buffer(2)]],
                                             uint2 gid [[thread_position_in_grid]]) {
-    if (int(gid.x) >= params.paddedSize || int(gid.y) >= params.paddedSize) {
+    if (int(gid.x) >= params.paddedWidth || int(gid.y) >= params.paddedHeight) {
         return;
     }
-    const uint index = gid.y * uint(params.paddedSize) + gid.x;
+    const uint index = gid.y * uint(params.paddedWidth) + gid.x;
     float value = 0.0f;
     if (int(gid.x) < params.width && int(gid.y) < params.height) {
         value = src[gid.y * uint(params.width) + gid.x];
@@ -1949,10 +2467,10 @@ kernel void lensDiffPadRgbChannelToComplexKernel(device const float4* src [[buff
                                                  device float2* dst [[buffer(1)]],
                                                  constant FftImageParamsGpu& params [[buffer(2)]],
                                                  uint2 gid [[thread_position_in_grid]]) {
-    if (int(gid.x) >= params.paddedSize || int(gid.y) >= params.paddedSize) {
+    if (int(gid.x) >= params.paddedWidth || int(gid.y) >= params.paddedHeight) {
         return;
     }
-    const uint index = gid.y * uint(params.paddedSize) + gid.x;
+    const uint index = gid.y * uint(params.paddedWidth) + gid.x;
     float value = 0.0f;
     if (int(gid.x) < params.width && int(gid.y) < params.height) {
         const float4 pixel = src[gid.y * uint(params.width) + gid.x];
@@ -1969,12 +2487,12 @@ kernel void lensDiffPadRgbToComplexStackKernel(device const float4* src [[buffer
                                                device float2* dst [[buffer(1)]],
                                                constant FftImageParamsGpu& params [[buffer(2)]],
                                                uint2 gid [[thread_position_in_grid]]) {
-    if (int(gid.x) >= params.paddedSize || int(gid.y) >= params.paddedSize * params.batchCount) {
+    if (int(gid.x) >= params.paddedWidth || int(gid.y) >= params.paddedHeight * params.batchCount) {
         return;
     }
-    const int batchIndex = int(gid.y) / params.paddedSize;
-    const int localY = int(gid.y) - batchIndex * params.paddedSize;
-    const uint index = uint(batchIndex * params.batchStride + localY * params.paddedSize + int(gid.x));
+    const int batchIndex = int(gid.y) / params.paddedHeight;
+    const int localY = int(gid.y) - batchIndex * params.paddedHeight;
+    const uint index = uint(batchIndex * params.batchStride + localY * params.paddedWidth + int(gid.x));
     float value = 0.0f;
     if (int(gid.x) < params.width && localY < params.height) {
         const float4 pixel = src[uint(localY) * uint(params.width) + gid.x];
@@ -1995,9 +2513,9 @@ kernel void lensDiffScatterKernelToComplexKernel(device const float* kernelValue
         return;
     }
     const int radius = params.kernelSize / 2;
-    const int dx = (int(gid.x) - radius + params.paddedSize) % params.paddedSize;
-    const int dy = (int(gid.y) - radius + params.paddedSize) % params.paddedSize;
-    dst[uint(dy) * uint(params.paddedSize) + uint(dx)] =
+    const int dx = (int(gid.x) - radius + params.paddedWidth) % params.paddedWidth;
+    const int dy = (int(gid.y) - radius + params.paddedHeight) % params.paddedHeight;
+    dst[uint(dy) * uint(params.paddedWidth) + uint(dx)] =
         float2(kernelValues[gid.y * uint(params.kernelSize) + gid.x], 0.0f);
 }
 
@@ -2034,6 +2552,24 @@ kernel void lensDiffMultiplyComplexPairsStackKernel(device const float2* lhs [[b
     dst[index] = complexMul(lhs[index], rhs[index]);
 }
 
+// Shared-driver multiply: each thread loads its driver element once
+// and loops over the kernel slices instead of re-reading the driver
+// once per slice.
+kernel void lensDiffMultiplySharedDriverStackKernel(device const float2* driver [[buffer(0)]],
+                                                    device const float2* kernelStack [[buffer(1)]],
+                                                    device float2* dst [[buffer(2)]],
+                                                    constant BatchFftParamsGpu& params [[buffer(3)]],
+                                                    uint gid [[thread_position_in_grid]]) {
+    if (int(gid) >= params.length) {
+        return;
+    }
+    const float2 d = driver[gid];
+    for (int s = 0; s < params.batchCount; ++s) {
+        const uint offset = uint(s) * uint(params.batchStride) + gid;
+        dst[offset] = complexMul(kernelStack[offset], d);
+    }
+}
+
 kernel void lensDiffReplicateComplexStackKernel(device const float2* src [[buffer(0)]],
                                                 device float2* dst [[buffer(1)]],
                                                 constant ReplicateComplexParamsGpu& params [[buffer(2)]],
@@ -2047,6 +2583,135 @@ kernel void lensDiffReplicateComplexStackKernel(device const float2* src [[buffe
     dst[dstIndex] = src[srcIndex];
 }
 
+// VkFFT R2C: pad a real plane into a strided real buffer (row pitch
+// paddedWidth + 2 floats) so a VkFFT R2C append can transform it in
+// place, and scatter a kernel into the same layout.
+kernel void lensDiffPadPlaneToRealStrideKernel(device const float* src [[buffer(0)]],
+                                               device float* dst [[buffer(1)]],
+                                               constant R2CParamsGpu& params [[buffer(2)]],
+                                               uint2 gid [[thread_position_in_grid]]) {
+    if (int(gid.x) >= params.paddedWidth || int(gid.y) >= params.paddedHeight) {
+        return;
+    }
+    dst[uint(gid.y) * uint(params.rowStrideFloats) + gid.x] =
+        (int(gid.x) < params.width && int(gid.y) < params.height)
+            ? src[uint(gid.y) * uint(params.width) + gid.x]
+            : 0.0f;
+}
+
+kernel void lensDiffScatterKernelToRealStrideKernel(device const float* kernelValues [[buffer(0)]],
+                                                    device float* dst [[buffer(1)]],
+                                                    constant R2CParamsGpu& params [[buffer(2)]],
+                                                    uint2 gid [[thread_position_in_grid]]) {
+    if (int(gid.x) >= params.kernelSize || int(gid.y) >= params.kernelSize) {
+        return;
+    }
+    const int radius = params.kernelSize / 2;
+    const int dx = (int(gid.x) - radius + params.paddedWidth) % params.paddedWidth;
+    const int dy = (int(gid.y) - radius + params.paddedHeight) % params.paddedHeight;
+    dst[uint(dy) * uint(params.rowStrideFloats) + uint(dx)] =
+        kernelValues[uint(gid.y) * uint(params.kernelSize) + gid.x];
+}
+
+// Copy half-width complex rows between the contiguous halfCount
+// layout (row pitch 2 * halfWidth floats) and the VkFFT R2C layout
+// (row pitch paddedWidth + 2 floats).
+kernel void lensDiffRepackHalfSpectrumKernel(device const float* src [[buffer(0)]],
+                                             device float* dst [[buffer(1)]],
+                                             constant R2CParamsGpu& params [[buffer(2)]],
+                                             uint2 gid [[thread_position_in_grid]]) {
+    if (int(gid.x) >= params.halfWidth || int(gid.y) >= params.paddedHeight) {
+        return;
+    }
+    const uint srcIndex = uint(gid.y) * uint(params.halfWidth * 2) + uint(gid.x) * 2u;
+    const uint dstIndex = uint(gid.y) * uint(params.rowStrideFloats) + uint(gid.x) * 2u;
+    dst[dstIndex] = src[srcIndex];
+    dst[dstIndex + 1] = src[srcIndex + 1];
+}
+
+kernel void lensDiffUnrepackHalfSpectrumKernel(device const float* src [[buffer(0)]],
+                                               device float* dst [[buffer(1)]],
+                                               constant R2CParamsGpu& params [[buffer(2)]],
+                                               uint2 gid [[thread_position_in_grid]]) {
+    if (int(gid.x) >= params.halfWidth || int(gid.y) >= params.paddedHeight) {
+        return;
+    }
+    const uint srcIndex = uint(gid.y) * uint(params.rowStrideFloats) + uint(gid.x) * 2u;
+    const uint dstIndex = uint(gid.y) * uint(params.halfWidth * 2) + uint(gid.x) * 2u;
+    dst[dstIndex] = src[srcIndex];
+    dst[dstIndex + 1] = src[srcIndex + 1];
+}
+
+// After an inverse R2C, extract one frame-sized, 1/N-clamped plane
+// from a strided padded real row layout.
+// Mono RGB R2C path: pad RGB into a slice-major VkFFT R2C work stack
+// (row pitch paddedWidth + 2 floats), multiply all three slices by the
+// shared monochrome kernel spectrum in place, then extract clamped RGBA
+// straight out of the padded inverse stack.
+kernel void lensDiffPadRgbToRealStrideStackKernel(device const float4* src [[buffer(0)]],
+                                                  device float* dst [[buffer(1)]],
+                                                  constant RgbR2CParamsGpu& params [[buffer(2)]],
+                                                  uint2 gid [[thread_position_in_grid]]) {
+    if (int(gid.x) >= params.rowStrideFloats || int(gid.y) >= params.paddedHeight * 3) {
+        return;
+    }
+    const int slice = int(gid.y) / params.paddedHeight;
+    const int y = int(gid.y) - slice * params.paddedHeight;
+    float value = 0.0f;
+    if (int(gid.x) < params.paddedWidth && int(gid.x) < params.width && y < params.height) {
+        const float4 pixel = src[uint(y) * uint(params.width) + gid.x];
+        value = slice == 0 ? pixel.x : (slice == 1 ? pixel.y : pixel.z);
+    }
+    const uint sliceStride = uint(params.sliceStrideFloats);
+    dst[uint(slice) * sliceStride + uint(y) * uint(params.rowStrideFloats) + gid.x] = value;
+}
+
+kernel void lensDiffMultiplySharedKernelOverStackKernel(device const float2* kernelSpec [[buffer(0)]],
+                                                        device float2* data [[buffer(1)]],
+                                                        constant BatchFftParamsGpu& params [[buffer(2)]],
+                                                        uint gid [[thread_position_in_grid]]) {
+    if (int(gid) >= params.length) {
+        return;
+    }
+    const float2 k = kernelSpec[gid];
+    for (int s = 0; s < params.batchCount; ++s) {
+        const uint offset = uint(s) * uint(params.batchStride) + gid;
+        data[offset] = complexMul(k, data[offset]);
+    }
+}
+
+kernel void lensDiffExtractClampRgbR2CStackKernel(device const float* workStack [[buffer(0)]],
+                                                 device float4* dst [[buffer(1)]],
+                                                 constant RgbR2CParamsGpu& params [[buffer(2)]],
+                                                 uint2 gid [[thread_position_in_grid]]) {
+    if (int(gid.x) >= params.width || int(gid.y) >= params.height) {
+        return;
+    }
+    const uint index = gid.y * uint(params.width) + gid.x;
+    const uint base = gid.y * uint(params.rowStrideFloats) + gid.x;
+    const uint sliceStride = uint(params.sliceStrideFloats);
+    float3 rgb = float3(max(0.0f, workStack[base] * params.scale),
+                        max(0.0f, workStack[base + sliceStride] * params.scale),
+                        max(0.0f, workStack[base + 2u * sliceStride] * params.scale));
+    if (params.shoulder > 0.0f) {
+        rgb.x = softShoulderSafe(rgb.x, params.shoulder);
+        rgb.y = softShoulderSafe(rgb.y, params.shoulder);
+        rgb.z = softShoulderSafe(rgb.z, params.shoulder);
+    }
+    dst[index] = float4(rgb, 1.0f);
+}
+
+kernel void lensDiffExtractClampR2CPlaneKernel(device const float* src [[buffer(0)]],
+                                               device float* dst [[buffer(1)]],
+                                               constant R2CParamsGpu& params [[buffer(2)]],
+                                               uint2 gid [[thread_position_in_grid]]) {
+    if (int(gid.x) >= params.width || int(gid.y) >= params.height) {
+        return;
+    }
+    dst[uint(gid.y) * uint(params.width) + gid.x] = max(
+        0.0f, src[uint(gid.y) * uint(params.rowStrideFloats) + gid.x] * params.scale);
+}
+
 kernel void lensDiffExtractRealPlaneKernel(device const float2* spectrum [[buffer(0)]],
                                            device float* dst [[buffer(1)]],
                                            constant FftImageParamsGpu& params [[buffer(2)]],
@@ -2054,7 +2719,7 @@ kernel void lensDiffExtractRealPlaneKernel(device const float2* spectrum [[buffe
     if (int(gid.x) >= params.width || int(gid.y) >= params.height) {
         return;
     }
-    const uint srcIndex = gid.y * uint(params.paddedSize) + gid.x;
+    const uint srcIndex = gid.y * uint(params.paddedWidth) + gid.x;
     const uint dstIndex = gid.y * uint(params.width) + gid.x;
     const float scale = 1.0f / max(float(params.batchStride), 1.0f);
     dst[dstIndex] = max(0.0f, spectrum[srcIndex].x * scale);
@@ -2252,6 +2917,128 @@ kernel void lensDiffMapSpectralStackKernel(device const float* planeStack [[buff
     dst[uint(zoneIndex * stackParams.planeStride) + pixelIndex] = float4(max(rgb, float3(0.0f)), 1.0f);
 }
 
+// Fused extract+map for the VkFFT R2C stack: reads the clamped frame
+// region straight out of the padded work stack (slice-major) and maps
+// all active bins to RGB in one pass, skipping per-bin frame planes.
+kernel void lensDiffMapSpectralR2CStackKernel(device const float* workStack [[buffer(0)]],
+                                              device float4* dst [[buffer(1)]],
+                                              constant SpectralR2CMapParamsGpu& params [[buffer(2)]],
+                                              uint2 gid [[thread_position_in_grid]]) {
+    if (int(gid.x) >= params.width || int(gid.y) >= params.height) {
+        return;
+    }
+    const uint pixelIndex = gid.y * uint(params.width) + gid.x;
+    const uint baseIndex = gid.y * uint(params.rowStrideFloats) + gid.x;
+    const int localBinCount = min(params.binCount, LENSDIFF_MAX_SPECTRAL_BINS);
+    float bins[LENSDIFF_MAX_SPECTRAL_BINS] = {0.0f};
+    for (int i = 0; i < localBinCount; ++i) {
+        const int srcSlice = i < params.activeBins ? i : 0;
+        bins[i] = max(0.0f, workStack[baseIndex + uint(srcSlice) * uint(params.sliceStrideFloats)] * params.scale);
+    }
+    const float3 natural = mulSpectralMatrix(params.naturalMatrix, bins, params.binCount);
+    const float3 styled = mulSpectralMatrix(params.styleMatrix, bins, params.binCount);
+    float3 rgb = mix(natural, styled, saturateSafe(params.spectrumForce));
+    rgb = max(rgb, float3(0.0f));
+    const float gray = safeLuma(rgb);
+    rgb = float3(gray) + (rgb - float3(gray)) * max(0.0f, params.spectrumSaturation);
+    if (params.chromaticAffectsLuma == 0) {
+        const float targetLuma = safeLuma(natural);
+        const float currentLuma = safeLuma(rgb);
+        if (currentLuma > 1e-6f) {
+            rgb *= targetLuma / currentLuma;
+        }
+    }
+    dst[pixelIndex] = float4(max(rgb, float3(0.0f)), 1.0f);
+}
+
+inline float3 lensDiffFinishSpectralR2CMap(float3 natural,
+                                           float3 styled,
+                                           float spectrumForce,
+                                           float spectrumSaturation,
+                                           int chromaticAffectsLuma) {
+    float3 rgb = mix(natural, styled, saturateSafe(spectrumForce));
+    rgb = max(rgb, float3(0.0f));
+    const float gray = safeLuma(rgb);
+    rgb = float3(gray) + (rgb - float3(gray)) * max(0.0f, spectrumSaturation);
+    if (chromaticAffectsLuma == 0) {
+        const float targetLuma = safeLuma(natural);
+        const float currentLuma = safeLuma(rgb);
+        if (currentLuma > 1e-6f) {
+            rgb *= targetLuma / currentLuma;
+        }
+    }
+    return max(rgb, float3(0.0f));
+}
+
+kernel void lensDiffMapSpectralR2CSplitAccumulateKernel(
+        device const float* workStack [[buffer(0)]],
+        device float4* dstEffect [[buffer(1)]],
+        device float4* dstCore [[buffer(2)]],
+        device float4* dstStructure [[buffer(3)]],
+        constant SpectralR2CSplitParamsGpu& params [[buffer(4)]],
+        uint2 gid [[thread_position_in_grid]]) {
+    if (int(gid.x) >= params.regionWidth || int(gid.y) >= params.regionHeight) {
+        return;
+    }
+    const int x = params.regionX + int(gid.x);
+    const int y = params.regionY + int(gid.y);
+    if (x < 0 || y < 0 || x >= params.width || y >= params.height) {
+        return;
+    }
+    const float denomX = float(max(1, params.width - 1));
+    const float denomY = float(max(1, params.height - 1));
+    const float px = (float(x) / denomX) * 2.0f;
+    const float py = (float(y) / denomY) * 2.0f;
+    const float wx = max(0.0f, 1.0f - abs(px - float(params.zoneX)));
+    const float wy = max(0.0f, 1.0f - abs(py - float(params.zoneY)));
+    const float weight = wx * wy;
+    if (weight <= 0.0f) {
+        return;
+    }
+
+    const uint baseIndex = uint(y) * uint(params.rowStrideFloats) + uint(x);
+    const uint sliceStride = uint(params.sliceStrideFloats);
+    const int localBinCount = min(params.binCount, LENSDIFF_MAX_SPECTRAL_BINS);
+    float coreBins[LENSDIFF_MAX_SPECTRAL_BINS] = {0.0f};
+    float structureBins[LENSDIFF_MAX_SPECTRAL_BINS] = {0.0f};
+    for (int i = 0; i < localBinCount; ++i) {
+        coreBins[i] = max(0.0f, workStack[baseIndex + uint(i) * sliceStride] * params.scale);
+        structureBins[i] = max(0.0f,
+            workStack[baseIndex + uint(params.activeBins + i) * sliceStride] * params.scale);
+    }
+    const float3 coreNatural = mulSpectralMatrix(params.naturalMatrix, coreBins, params.binCount);
+    const float3 coreStyled = mulSpectralMatrix(params.styleMatrix, coreBins, params.binCount);
+    const float3 structureNatural = mulSpectralMatrix(params.naturalMatrix, structureBins, params.binCount);
+    const float3 structureStyled = mulSpectralMatrix(params.styleMatrix, structureBins, params.binCount);
+    float3 coreRgb = lensDiffFinishSpectralR2CMap(coreNatural, coreStyled,
+                                                  params.spectrumForce, params.spectrumSaturation,
+                                                  params.chromaticAffectsLuma);
+    float3 structureRgb = lensDiffFinishSpectralR2CMap(structureNatural, structureStyled,
+                                                       params.spectrumForce, params.spectrumSaturation,
+                                                       params.chromaticAffectsLuma);
+    if (params.coreShoulder > 0.0f) {
+        coreRgb.x = softShoulderSafe(coreRgb.x, params.coreShoulder);
+        coreRgb.y = softShoulderSafe(coreRgb.y, params.coreShoulder);
+        coreRgb.z = softShoulderSafe(coreRgb.z, params.coreShoulder);
+    }
+    if (params.structureShoulder > 0.0f) {
+        structureRgb.x = softShoulderSafe(structureRgb.x, params.structureShoulder);
+        structureRgb.y = softShoulderSafe(structureRgb.y, params.structureShoulder);
+        structureRgb.z = softShoulderSafe(structureRgb.z, params.structureShoulder);
+    }
+    const float3 effectRgb = max(coreRgb * max(0.0f, params.coreGain) +
+                                 structureRgb * max(0.0f, params.structureGain),
+                                 float3(0.0f));
+    const uint index = uint(y) * uint(params.width) + uint(x);
+    dstEffect[index] += float4(effectRgb * weight, 0.0f);
+    if (params.writeCore != 0) {
+        dstCore[index] += float4(coreRgb * weight, 0.0f);
+    }
+    if (params.writeStructure != 0) {
+        dstStructure[index] += float4(structureRgb * weight, 0.0f);
+    }
+}
+
 kernel void lensDiffCompositeKernel(device const float4* linearSrc [[buffer(0)]],
                                     device const float4* redistributed [[buffer(1)]],
                                     device const float4* effect [[buffer(2)]],
@@ -2262,13 +3049,42 @@ kernel void lensDiffCompositeKernel(device const float4* linearSrc [[buffer(0)]]
         return;
     }
     const uint index = gid.y * uint(params.width) + gid.x;
+    const float3 scaledEffect = effect[index].xyz * params.preserveScale;
     const float3 raw = max(float3(0.0f),
                            linearSrc[index].xyz - redistributed[index].xyz * params.coreCompensation +
-                               effect[index].xyz * params.effectGain);
+                               scaledEffect * params.effectGain);
     const float3 floorRgb = max(float3(0.0f),
                                 linearSrc[index].xyz - redistributed[index].xyz * params.maxRedistributedSubtractScale);
     const float3 rgb = max(raw, floorRgb);
     dst[index] = float4(rgb, linearSrc[index].w);
+}
+
+// Fused composite + output packing for the full-frame contiguous
+// destination case: writes encoded RGB + alpha straight into the host
+// destination buffer, skipping the intermediate RGBA buffer and the
+// separate pack pass.
+kernel void lensDiffCompositeToPackedKernel(device const float4* linearSrc [[buffer(0)]],
+                                            device const float4* redistributed [[buffer(1)]],
+                                            device const float4* effect [[buffer(2)]],
+                                            device float* dst [[buffer(3)]],
+                                            constant CompositePackedParamsGpu& params [[buffer(4)]],
+                                            uint2 gid [[thread_position_in_grid]]) {
+    if (int(gid.x) >= params.width || int(gid.y) >= params.height) {
+        return;
+    }
+    const uint index = gid.y * uint(params.width) + gid.x;
+    const float3 src = linearSrc[index].xyz;
+    const float3 redist = redistributed[index].xyz;
+    const float3 scaledEffect = effect[index].xyz * params.preserveScale;
+    const float3 raw = max(float3(0.0f),
+                           src - redist * params.coreCompensation + scaledEffect * params.effectGain);
+    const float3 floorRgb = max(float3(0.0f), src - redist * params.maxRedistributedSubtractScale);
+    const float3 rgb = max(raw, floorRgb);
+    const uint dstIndex = index * 4u;
+    dst[dstIndex + 0u] = encodeChannel(rgb.x, params.inputTransfer);
+    dst[dstIndex + 1u] = encodeChannel(rgb.y, params.inputTransfer);
+    dst[dstIndex + 2u] = encodeChannel(rgb.z, params.inputTransfer);
+    dst[dstIndex + 3u] = linearSrc[index].w;
 }
 
 kernel void lensDiffScaleRgbKernel(device float4* image [[buffer(0)]],
@@ -2415,10 +3231,393 @@ kernel void lensDiffCreativeFringeKernel(device const float4* src [[buffer(0)]],
     const float4 sourcePixel = src[index];
     const float4 outPixel = float4(red.x, green.y, blue.z, sourcePixel.w);
     dst[index] = outPixel;
-    preview[index] = float4(abs(outPixel.x - sourcePixel.x),
-                            abs(outPixel.y - sourcePixel.y),
-                            abs(outPixel.z - sourcePixel.z),
-                            1.0f);
+    if (params.writePreview != 0) {
+        preview[index] = float4(abs(outPixel.x - sourcePixel.x),
+                                abs(outPixel.y - sourcePixel.y),
+                                abs(outPixel.z - sourcePixel.z),
+                                1.0f);
+    }
+}
+
+// Separable Gaussian blur, horizontal pass (radius <= 128). Each
+// threadgroup covers a 512-pixel row tile with 128 threads, each
+// thread producing 4 adjacent outputs; the shared tile is swizzled
+// (index + index / 32) for bank-conflict-free stride-4 access.
+kernel void lensDiffScatterHorizontalKernel(device const float4* src [[buffer(0)]],
+                                            device float4* dst [[buffer(1)]],
+                                            device const float* kernel1d [[buffer(2)]],
+                                            constant ScatterParamsGpu& params [[buffer(3)]],
+                                            uint2 tg [[threadgroup_position_in_grid]],
+                                            uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup float tileR[792];
+    threadgroup float tileG[792];
+    threadgroup float tileB[792];
+    threadgroup float wpad[264];
+
+    constexpr int kOutputsPerThread = 4;
+    constexpr int kTileWidth = 512;
+    const int radius = params.radius;
+    const int loadWidth = kTileWidth + 2 * radius;
+    const int wpadLen = 2 * radius + 1 + 2 * (kOutputsPerThread - 1);
+    const int row = int(tg.y);
+    if (row >= params.height) {
+        return;
+    }
+    const int baseX = int(tg.x) * kTileWidth - radius;
+    for (int index = int(tid); index < loadWidth; index += 128) {
+        const int x = baseX + index;
+        const int swz = index + (index >> 5);
+        if (x >= 0 && x < params.width) {
+            const uint srcIndex = uint(row) * uint(params.width) + uint(x);
+            const float4 pixel = src[srcIndex];
+            tileR[swz] = pixel.x;
+            tileG[swz] = pixel.y;
+            tileB[swz] = pixel.z;
+        } else {
+            tileR[swz] = 0.0f;
+            tileG[swz] = 0.0f;
+            tileB[swz] = 0.0f;
+        }
+    }
+    for (int index = int(tid); index < wpadLen; index += 128) {
+        const int sourceIndex = index - (kOutputsPerThread - 1);
+        wpad[index] = (sourceIndex >= 0 && sourceIndex <= 2 * radius)
+            ? kernel1d[uint(sourceIndex)]
+            : 0.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const int outBase = int(tg.x) * kTileWidth + int(tid) * kOutputsPerThread;
+    if (outBase >= params.width) {
+        return;
+    }
+    float outR[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float outG[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float outB[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    constexpr int kPad = kOutputsPerThread - 1;
+    float weights[4];
+    for (int k = 0; k < kOutputsPerThread; ++k) {
+        weights[k] = wpad[kPad - k];
+    }
+    const int windowQMax = 2 * radius + kPad;
+    int tileIndex = int(tid) * kOutputsPerThread;
+    for (int q = 0; q <= windowQMax; ++q, ++tileIndex) {
+        const int swz = tileIndex + (tileIndex >> 5);
+        const float vR = tileR[swz];
+        const float vG = tileG[swz];
+        const float vB = tileB[swz];
+        for (int k = 0; k < kOutputsPerThread; ++k) {
+            const float w = weights[k];
+            outR[k] = fma(w, vR, outR[k]);
+            outG[k] = fma(w, vG, outG[k]);
+            outB[k] = fma(w, vB, outB[k]);
+        }
+        if (q < windowQMax) {
+            for (int k = kOutputsPerThread - 1; k >= 1; --k) {
+                weights[k] = weights[k - 1];
+            }
+            weights[0] = wpad[kPad + q + 1];
+        }
+    }
+    const uint rowOffset = uint(row) * uint(params.width);
+    for (int k = 0; k < kOutputsPerThread; ++k) {
+        const int x = outBase + k;
+        if (x < params.width) {
+            dst[rowOffset + uint(x)] = float4(outR[k], outG[k], outB[k], 1.0f);
+        }
+    }
+}
+
+// Separable Gaussian blur, vertical pass (radius <= 128). Each
+// threadgroup covers a 16x64 tile with 128 threads (16 x 8), each
+// thread producing 8 adjacent outputs per column. Channels are
+// processed one at a time through one shared tile (row stride 18).
+// When useBase is set, blends base + blendGain * blur into dst.
+kernel void lensDiffScatterVerticalKernel(device const float4* src [[buffer(0)]],
+                                          device float4* dst [[buffer(1)]],
+                                          device const float4* base [[buffer(2)]],
+                                          device const float* kernel1d [[buffer(3)]],
+                                          constant ScatterParamsGpu& params [[buffer(4)]],
+                                          uint2 tg [[threadgroup_position_in_grid]],
+                                          uint2 ltid [[thread_position_in_threadgroup]]) {
+    threadgroup float tile[5760];
+    threadgroup float wpad[272];
+
+    constexpr int kOutputsPerThread = 8;
+    constexpr int kTileWidth = 16;
+    constexpr int kTileHeight = 64;
+    constexpr int kRowStride = 18;
+    constexpr int kPad = kOutputsPerThread - 1;
+    const int radius = params.radius;
+    const int loadRows = kTileHeight + 2 * radius;
+    const int wpadLen = 2 * radius + 1 + 2 * kPad;
+    const int tx = int(ltid.x);
+    const int ty = int(ltid.y);
+    const int tid = ty * kTileWidth + tx;
+    for (int index = tid; index < wpadLen; index += 128) {
+        const int sourceIndex = index - kPad;
+        wpad[index] = (sourceIndex >= 0 && sourceIndex <= 2 * radius)
+            ? kernel1d[uint(sourceIndex)]
+            : 0.0f;
+    }
+    const int baseX = int(tg.x) * kTileWidth;
+    const int tileBaseY = int(tg.y) * kTileHeight - radius;
+    const int outY0 = int(tg.y) * kTileHeight + ty * kOutputsPerThread;
+    const int x = baseX + tx;
+    const int windowQMax = 2 * radius + kPad;
+    float outR[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    float outG[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    float outB[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    const int loadCount = loadRows * kTileWidth;
+    for (int channel = 0; channel < 3; ++channel) {
+        for (int index = tid; index < loadCount; index += 128) {
+            const int loadRow = index / kTileWidth;
+            const int loadCol = index - loadRow * kTileWidth;
+            const int gx = baseX + loadCol;
+            const int gy = tileBaseY + loadRow;
+            float value = 0.0f;
+            if (gx >= 0 && gx < params.width && gy >= 0 && gy < params.height) {
+                const float4 pixel = src[uint(gy) * uint(params.width) + uint(gx)];
+                value = channel == 0 ? pixel.x : (channel == 1 ? pixel.y : pixel.z);
+            }
+            tile[loadRow * kRowStride + loadCol] = value;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float out[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        float weights[8];
+        for (int k = 0; k < kOutputsPerThread; ++k) {
+            weights[k] = wpad[kPad - k];
+        }
+        const int tileColumnBase = (ty * kOutputsPerThread) * kRowStride + tx;
+        for (int q = 0; q <= windowQMax; ++q) {
+            const float v = tile[tileColumnBase + q * kRowStride];
+            for (int k = 0; k < kOutputsPerThread; ++k) {
+                out[k] = fma(weights[k], v, out[k]);
+            }
+            if (q < windowQMax) {
+                for (int k = kOutputsPerThread - 1; k >= 1; --k) {
+                    weights[k] = weights[k - 1];
+                }
+                weights[0] = wpad[kPad + q + 1];
+            }
+        }
+        if (channel == 0) {
+            for (int k = 0; k < kOutputsPerThread; ++k) outR[k] = out[k];
+        } else if (channel == 1) {
+            for (int k = 0; k < kOutputsPerThread; ++k) outG[k] = out[k];
+        } else {
+            for (int k = 0; k < kOutputsPerThread; ++k) outB[k] = out[k];
+        }
+        if (channel < 2) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+    if (x < params.width) {
+        for (int k = 0; k < kOutputsPerThread; ++k) {
+            const int y = outY0 + k;
+            if (y < params.height) {
+                const uint dstIndex = uint(y) * uint(params.width) + uint(x);
+                if (params.useBase != 0) {
+                    const float4 basePixel = base[dstIndex];
+                    dst[dstIndex] = float4(basePixel.x + params.blendGain * outR[k],
+                                           basePixel.y + params.blendGain * outG[k],
+                                           basePixel.z + params.blendGain * outB[k],
+                                           1.0f);
+                } else {
+                    dst[dstIndex] = float4(outR[k], outG[k], outB[k], 1.0f);
+                }
+            }
+        }
+    }
+}
+
+// Wide-radius separable scatter variants (128 < radius <= 256).
+// Horizontal uses a 1056-float swizzled tile per channel; vertical uses
+// an 8x16 tile with 64 threads (8x8) and 2 outputs/thread to stay under
+// the 32 KB threadgroup-memory limit.
+kernel void lensDiffScatterHorizontalWideKernel(device const float4* src [[buffer(0)]],
+                                                device float4* dst [[buffer(1)]],
+                                                device const float* kernel1d [[buffer(2)]],
+                                                constant ScatterParamsGpu& params [[buffer(3)]],
+                                                uint2 tg [[threadgroup_position_in_grid]],
+                                                uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup float tileR[1056];
+    threadgroup float tileG[1056];
+    threadgroup float tileB[1056];
+    threadgroup float wpad[520];
+
+    constexpr int kOutputsPerThread = 4;
+    constexpr int kTileWidth = 512;
+    const int radius = params.radius;
+    const int loadWidth = kTileWidth + 2 * radius;
+    const int wpadLen = 2 * radius + 1 + 2 * (kOutputsPerThread - 1);
+    const int row = int(tg.y);
+    if (row >= params.height) {
+        return;
+    }
+    const int baseX = int(tg.x) * kTileWidth - radius;
+    for (int index = int(tid); index < loadWidth; index += 128) {
+        const int x = baseX + index;
+        const int swz = index + (index >> 5);
+        if (x >= 0 && x < params.width) {
+            const uint srcIndex = uint(row) * uint(params.width) + uint(x);
+            const float4 pixel = src[srcIndex];
+            tileR[swz] = pixel.x;
+            tileG[swz] = pixel.y;
+            tileB[swz] = pixel.z;
+        } else {
+            tileR[swz] = 0.0f;
+            tileG[swz] = 0.0f;
+            tileB[swz] = 0.0f;
+        }
+    }
+    for (int index = int(tid); index < wpadLen; index += 128) {
+        const int sourceIndex = index - (kOutputsPerThread - 1);
+        wpad[index] = (sourceIndex >= 0 && sourceIndex <= 2 * radius)
+            ? kernel1d[uint(sourceIndex)]
+            : 0.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const int outBase = int(tg.x) * kTileWidth + int(tid) * kOutputsPerThread;
+    if (outBase >= params.width) {
+        return;
+    }
+    float outR[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float outG[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float outB[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    constexpr int kPad = kOutputsPerThread - 1;
+    float weights[4];
+    for (int k = 0; k < kOutputsPerThread; ++k) {
+        weights[k] = wpad[kPad - k];
+    }
+    const int windowQMax = 2 * radius + kPad;
+    int tileIndex = int(tid) * kOutputsPerThread;
+    for (int q = 0; q <= windowQMax; ++q, ++tileIndex) {
+        const int swz = tileIndex + (tileIndex >> 5);
+        const float vR = tileR[swz];
+        const float vG = tileG[swz];
+        const float vB = tileB[swz];
+        for (int k = 0; k < kOutputsPerThread; ++k) {
+            const float w = weights[k];
+            outR[k] = fma(w, vR, outR[k]);
+            outG[k] = fma(w, vG, outG[k]);
+            outB[k] = fma(w, vB, outB[k]);
+        }
+        if (q < windowQMax) {
+            for (int k = kOutputsPerThread - 1; k >= 1; --k) {
+                weights[k] = weights[k - 1];
+            }
+            weights[0] = wpad[kPad + q + 1];
+        }
+    }
+    const uint rowOffset = uint(row) * uint(params.width);
+    for (int k = 0; k < kOutputsPerThread; ++k) {
+        const int x = outBase + k;
+        if (x < params.width) {
+            dst[rowOffset + uint(x)] = float4(outR[k], outG[k], outB[k], 1.0f);
+        }
+    }
+}
+
+kernel void lensDiffScatterVerticalWideKernel(device const float4* src [[buffer(0)]],
+                                              device float4* dst [[buffer(1)]],
+                                              device const float4* base [[buffer(2)]],
+                                              device const float* kernel1d [[buffer(3)]],
+                                              constant ScatterParamsGpu& params [[buffer(4)]],
+                                              uint2 tg [[threadgroup_position_in_grid]],
+                                              uint2 ltid [[thread_position_in_threadgroup]]) {
+    threadgroup float tile[4752];
+    threadgroup float wpad[516];
+
+    constexpr int kOutputsPerThread = 2;
+    constexpr int kTileWidth = 8;
+    constexpr int kTileHeight = 16;
+    constexpr int kRowStride = 9;
+    constexpr int kPad = kOutputsPerThread - 1;
+    const int radius = params.radius;
+    const int loadRows = kTileHeight + 2 * radius;
+    const int wpadLen = 2 * radius + 1 + 2 * kPad;
+    const int tx = int(ltid.x);
+    const int ty = int(ltid.y);
+    const int tid = ty * kTileWidth + tx;
+    for (int index = tid; index < wpadLen; index += 64) {
+        const int sourceIndex = index - kPad;
+        wpad[index] = (sourceIndex >= 0 && sourceIndex <= 2 * radius)
+            ? kernel1d[uint(sourceIndex)]
+            : 0.0f;
+    }
+    const int baseX = int(tg.x) * kTileWidth;
+    const int tileBaseY = int(tg.y) * kTileHeight - radius;
+    const int outY0 = int(tg.y) * kTileHeight + ty * kOutputsPerThread;
+    const int x = baseX + tx;
+    const int windowQMax = 2 * radius + kPad;
+    float outR[2] = {0.0f, 0.0f};
+    float outG[2] = {0.0f, 0.0f};
+    float outB[2] = {0.0f, 0.0f};
+    const int loadCount = loadRows * kTileWidth;
+    for (int channel = 0; channel < 3; ++channel) {
+        for (int index = tid; index < loadCount; index += 64) {
+            const int loadRow = index / kTileWidth;
+            const int loadCol = index - loadRow * kTileWidth;
+            const int gx = baseX + loadCol;
+            const int gy = tileBaseY + loadRow;
+            float value = 0.0f;
+            if (gx >= 0 && gx < params.width && gy >= 0 && gy < params.height) {
+                const float4 pixel = src[uint(gy) * uint(params.width) + uint(gx)];
+                value = channel == 0 ? pixel.x : (channel == 1 ? pixel.y : pixel.z);
+            }
+            tile[loadRow * kRowStride + loadCol] = value;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float out[2] = {0.0f, 0.0f};
+        float weights[2];
+        for (int k = 0; k < kOutputsPerThread; ++k) {
+            weights[k] = wpad[kPad - k];
+        }
+        const int tileColumnBase = (ty * kOutputsPerThread) * kRowStride + tx;
+        for (int q = 0; q <= windowQMax; ++q) {
+            const float v = tile[tileColumnBase + q * kRowStride];
+            for (int k = 0; k < kOutputsPerThread; ++k) {
+                out[k] = fma(weights[k], v, out[k]);
+            }
+            if (q < windowQMax) {
+                for (int k = kOutputsPerThread - 1; k >= 1; --k) {
+                    weights[k] = weights[k - 1];
+                }
+                weights[0] = wpad[kPad + q + 1];
+            }
+        }
+        if (channel == 0) {
+            for (int k = 0; k < kOutputsPerThread; ++k) outR[k] = out[k];
+        } else if (channel == 1) {
+            for (int k = 0; k < kOutputsPerThread; ++k) outG[k] = out[k];
+        } else {
+            for (int k = 0; k < kOutputsPerThread; ++k) outB[k] = out[k];
+        }
+        if (channel < 2) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+    if (x < params.width) {
+        for (int k = 0; k < kOutputsPerThread; ++k) {
+            const int y = outY0 + k;
+            if (y < params.height) {
+                const uint dstIndex = uint(y) * uint(params.width) + uint(x);
+                if (params.useBase != 0) {
+                    const float4 basePixel = base[dstIndex];
+                    dst[dstIndex] = float4(basePixel.x + params.blendGain * outR[k],
+                                           basePixel.y + params.blendGain * outG[k],
+                                           basePixel.z + params.blendGain * outB[k],
+                                           1.0f);
+                } else {
+                    dst[dstIndex] = float4(outR[k], outG[k], outB[k], 1.0f);
+                }
+            }
+        }
+    }
 }
 
 kernel void lensDiffPackGrayKernel(device const float* gray [[buffer(0)]],
@@ -2582,17 +3781,62 @@ kernel void lensDiffRingSumCountKernel(device const float* kernelValues [[buffer
     if (int(gid) > params.radiusMax) {
         return;
     }
-    const float center = float(params.kernelSize - 1) * 0.5f;
+    const int ring = int(gid);
+    const int size = params.kernelSize;
+    const int radiusMax = params.radiusMax;
+    const float center = float(size - 1) * 0.5f;
+    const int centerInt = int(center);
+    const float maxCornerRadius = length(float2(center, center)) + 1.0f;
+    const bool clamped = ring == radiusMax;
+    const float outerRadius = clamped ? maxCornerRadius : (float(ring) + 0.75f);
+    const float innerRadius = max(0.0f, float(ring) - 0.75f);
+    const float outerRadiusSq = outerRadius * outerRadius;
+    const float innerRadiusSq = innerRadius * innerRadius;
+    const int yMin = max(0, int(floor(center - outerRadius)) - 1);
+    const int yMax = min(size - 1, int(ceil(center + outerRadius)) + 1);
     float sum = 0.0f;
     uint count = 0u;
-    for (int y = 0; y < params.kernelSize; ++y) {
-        for (int x = 0; x < params.kernelSize; ++x) {
-            const float dx = float(x) - center;
-            const float dy = float(y) - center;
-            const int r = min(params.radiusMax, int(round(length(float2(dx, dy)))));
-            if (r == int(gid)) {
-                sum += kernelValues[uint(y * params.kernelSize + x)];
-                count += 1u;
+    for (int y = yMin; y <= yMax; ++y) {
+        const float dy = float(y) - center;
+        const float dy2 = dy * dy;
+        if (dy2 > outerRadiusSq) {
+            continue;
+        }
+        const float outerX = sqrt(max(0.0f, outerRadiusSq - dy2));
+        const float innerX = (dy2 < innerRadiusSq) ? sqrt(max(0.0f, innerRadiusSq - dy2)) : 0.0f;
+        const int xMin = max(0, int(floor(center - outerX)) - 1);
+        const int xMax = min(size - 1, int(ceil(center + outerX)) + 1);
+        if (xMin > xMax) {
+            continue;
+        }
+        if (innerX <= 0.5f) {
+            for (int x = xMin; x <= xMax; ++x) {
+                const float dx = float(x) - center;
+                const int r = min(radiusMax, int(round(length(float2(dx, dy)))));
+                if (r == ring) {
+                    sum += kernelValues[uint(y * size + x)];
+                    count += 1u;
+                }
+            }
+        } else {
+            int leftMax = min(xMax, min(centerInt, int(floor(center - innerX)) + 1));
+            for (int x = xMin; x <= leftMax; ++x) {
+                const float dx = float(x) - center;
+                const int r = min(radiusMax, int(round(length(float2(dx, dy)))));
+                if (r == ring) {
+                    sum += kernelValues[uint(y * size + x)];
+                    count += 1u;
+                }
+            }
+            int rightMin = max(xMin, max(centerInt + 1, int(ceil(center + innerX)) - 1));
+            rightMin = max(rightMin, leftMax + 1);
+            for (int x = rightMin; x <= xMax; ++x) {
+                const float dx = float(x) - center;
+                const int r = min(radiusMax, int(round(length(float2(dx, dy)))));
+                if (r == ring) {
+                    sum += kernelValues[uint(y * size + x)];
+                    count += 1u;
+                }
             }
         }
     }
@@ -2651,18 +3895,66 @@ kernel void lensDiffRingEnergyPeakKernel(device const float* kernelValues [[buff
     if (int(gid) > params.radiusMax) {
         return;
     }
-    const float center = float(params.kernelSize - 1) * 0.5f;
+    const int ring = int(gid);
+    const int size = params.kernelSize;
+    const int radiusMax = params.radiusMax;
+    const float center = float(size - 1) * 0.5f;
+    const int centerInt = int(center);
+    const float maxCornerRadius = length(float2(center, center)) + 1.0f;
+    const bool clamped = ring == radiusMax;
+    const float outerRadius = clamped ? maxCornerRadius
+                                      : ((ring == 0) ? 0.75f : (float(ring) + 0.75f));
+    const float innerRadius = (ring == 0) ? 0.0f : max(0.0f, float(ring) - 1.75f);
+    const float outerRadiusSq = outerRadius * outerRadius;
+    const float innerRadiusSq = innerRadius * innerRadius;
+    const int yMin = max(0, int(floor(center - outerRadius)) - 1);
+    const int yMax = min(size - 1, int(ceil(center + outerRadius)) + 1);
     float energy = 0.0f;
     float peak = 0.0f;
-    for (int y = 0; y < params.kernelSize; ++y) {
-        for (int x = 0; x < params.kernelSize; ++x) {
-            const float dx = float(x) - center;
-            const float dy = float(y) - center;
-            const int r = min(params.radiusMax, int(ceil(length(float2(dx, dy)))));
-            if (r == int(gid)) {
-                const float value = kernelValues[uint(y * params.kernelSize + x)];
-                energy += value;
-                peak = max(peak, value);
+    for (int y = yMin; y <= yMax; ++y) {
+        const float dy = float(y) - center;
+        const float dy2 = dy * dy;
+        if (dy2 > outerRadiusSq) {
+            continue;
+        }
+        const float outerX = sqrt(max(0.0f, outerRadiusSq - dy2));
+        const float innerX = (dy2 < innerRadiusSq) ? sqrt(max(0.0f, innerRadiusSq - dy2)) : 0.0f;
+        const int xMin = max(0, int(floor(center - outerX)) - 1);
+        const int xMax = min(size - 1, int(ceil(center + outerX)) + 1);
+        if (xMin > xMax) {
+            continue;
+        }
+        if (innerX <= 0.5f) {
+            for (int x = xMin; x <= xMax; ++x) {
+                const float dx = float(x) - center;
+                const int r = min(radiusMax, int(ceil(length(float2(dx, dy)))));
+                if (r == ring) {
+                    const float value = kernelValues[uint(y * size + x)];
+                    energy += value;
+                    peak = max(peak, value);
+                }
+            }
+        } else {
+            int leftMax = min(xMax, min(centerInt, int(floor(center - innerX)) + 1));
+            for (int x = xMin; x <= leftMax; ++x) {
+                const float dx = float(x) - center;
+                const int r = min(radiusMax, int(ceil(length(float2(dx, dy)))));
+                if (r == ring) {
+                    const float value = kernelValues[uint(y * size + x)];
+                    energy += value;
+                    peak = max(peak, value);
+                }
+            }
+            int rightMin = max(xMin, max(centerInt + 1, int(ceil(center + innerX)) - 1));
+            rightMin = max(rightMin, leftMax + 1);
+            for (int x = rightMin; x <= xMax; ++x) {
+                const float dx = float(x) - center;
+                const int r = min(radiusMax, int(ceil(length(float2(dx, dy)))));
+                if (r == ring) {
+                    const float value = kernelValues[uint(y * size + x)];
+                    energy += value;
+                    peak = max(peak, value);
+                }
             }
         }
     }
@@ -2681,6 +3973,25 @@ kernel void lensDiffCropKernel(device const float* src [[buffer(0)]],
     const int sx = srcCenter - params.kernelRadius + int(gid.x);
     const int sy = srcCenter - params.kernelRadius + int(gid.y);
     dst[uint(gid.y) * uint(params.kernelSize) + gid.x] = src[uint(sy * params.width + sx)];
+}
+
+struct LensDiffHashParams {
+    uint valueCount;
+};
+
+kernel void lensDiffHashBufferKernel(device const float* values [[buffer(0)]],
+                                     constant LensDiffHashParams& params [[buffer(1)]],
+                                     device uint* partial [[buffer(2)]],
+                                     uint gid [[thread_position_in_grid]]) {
+    uint h1 = 2166136261u ^ (gid * 16777619u);
+    uint h2 = 2246822519u ^ (gid * 3266489917u);
+    for (uint i = gid; i < params.valueCount; i += 256u) {
+        const uint bits = as_type<uint>(values[i]);
+        h1 = (h1 ^ bits) * 16777619u;
+        h2 = (h2 ^ (bits + 0x9E3779B9u)) * 2246822519u;
+    }
+    partial[gid * 2u] = h1;
+    partial[gid * 2u + 1u] = h2;
 }
 )METAL";
 
@@ -2763,6 +4074,7 @@ std::shared_ptr<PipelineBundle> ensurePipelines(id<MTLDevice> device, std::strin
     next.decodeSource = makePipeline(device, library, @"lensDiffDecodeSourceKernel", error);
     next.prepare = makePipeline(device, library, @"lensDiffPrepareKernel", error);
     next.prepareFromLinear = makePipeline(device, library, @"lensDiffPrepareFromLinearKernel", error);
+    next.decodeAndPrepare = makePipeline(device, library, @"lensDiffDecodeAndPrepareKernel", error);
     next.convolveRgb = makePipeline(device, library, @"lensDiffConvolveRgbKernel", error);
     next.convolveScalar = makePipeline(device, library, @"lensDiffConvolveScalarKernel", error);
     next.padPlaneToComplex = makePipeline(device, library, @"lensDiffPadPlaneToComplexKernel", error);
@@ -2772,8 +4084,17 @@ std::shared_ptr<PipelineBundle> ensurePipelines(id<MTLDevice> device, std::strin
     next.multiplyComplex = makePipeline(device, library, @"lensDiffMultiplyComplexKernel", error);
     next.multiplyComplexBroadcast = makePipeline(device, library, @"lensDiffMultiplyComplexBroadcastKernel", error);
     next.multiplyComplexPairsStack = makePipeline(device, library, @"lensDiffMultiplyComplexPairsStackKernel", error);
+    next.multiplySharedDriverStack = makePipeline(device, library, @"lensDiffMultiplySharedDriverStackKernel", error);
     next.replicateComplexStack = makePipeline(device, library, @"lensDiffReplicateComplexStackKernel", error);
     next.extractRealPlane = makePipeline(device, library, @"lensDiffExtractRealPlaneKernel", error);
+    next.padPlaneToRealStride = makePipeline(device, library, @"lensDiffPadPlaneToRealStrideKernel", error);
+    next.padRgbToRealStrideStack = makePipeline(device, library, @"lensDiffPadRgbToRealStrideStackKernel", error);
+    next.scatterKernelToRealStride = makePipeline(device, library, @"lensDiffScatterKernelToRealStrideKernel", error);
+    next.multiplySharedKernelOverStack = makePipeline(device, library, @"lensDiffMultiplySharedKernelOverStackKernel", error);
+    next.extractClampRgbR2CStack = makePipeline(device, library, @"lensDiffExtractClampRgbR2CStackKernel", error);
+    next.repackHalfSpectrum = makePipeline(device, library, @"lensDiffRepackHalfSpectrumKernel", error);
+    next.unrepackHalfSpectrum = makePipeline(device, library, @"lensDiffUnrepackHalfSpectrumKernel", error);
+    next.extractClampR2CPlane = makePipeline(device, library, @"lensDiffExtractClampR2CPlaneKernel", error);
     next.packPlanesToRgba = makePipeline(device, library, @"lensDiffPackPlanesToRgbaKernel", error);
     next.packPlaneTripletsToRgbaStack = makePipeline(device, library, @"lensDiffPackPlaneTripletsToRgbaStackKernel", error);
     next.applyShoulder = makePipeline(device, library, @"lensDiffApplyShoulderKernel", error);
@@ -2782,13 +4103,20 @@ std::shared_ptr<PipelineBundle> ensurePipelines(id<MTLDevice> device, std::strin
     next.combineStack = makePipeline(device, library, @"lensDiffCombineStackKernel", error);
     next.mapSpectral = makePipeline(device, library, @"lensDiffMapSpectralKernel", error);
     next.mapSpectralStack = makePipeline(device, library, @"lensDiffMapSpectralStackKernel", error);
+    next.mapSpectralR2CStack = makePipeline(device, library, @"lensDiffMapSpectralR2CStackKernel", error);
+    next.mapSpectralR2CSplitAccumulate = makePipeline(device, library, @"lensDiffMapSpectralR2CSplitAccumulateKernel", error);
     next.composite = makePipeline(device, library, @"lensDiffCompositeKernel", error);
+    next.compositeToPacked = makePipeline(device, library, @"lensDiffCompositeToPackedKernel", error);
     next.scaleRgb = makePipeline(device, library, @"lensDiffScaleRgbKernel", error);
     next.scaleScalar = makePipeline(device, library, @"lensDiffScaleScalarKernel", error);
     next.accumulateWeighted = makePipeline(device, library, @"lensDiffAccumulateWeightedKernel", error);
     next.accumulateWeightedRgbStack = makePipeline(device, library, @"lensDiffAccumulateWeightedRgbStackKernel", error);
     next.accumulateWeightedPlanesStack = makePipeline(device, library, @"lensDiffAccumulateWeightedPlanesStackKernel", error);
     next.creativeFringe = makePipeline(device, library, @"lensDiffCreativeFringeKernel", error);
+    next.scatterHorizontal = makePipeline(device, library, @"lensDiffScatterHorizontalKernel", error);
+    next.scatterVertical = makePipeline(device, library, @"lensDiffScatterVerticalKernel", error);
+    next.scatterHorizontalWide = makePipeline(device, library, @"lensDiffScatterHorizontalWideKernel", error);
+    next.scatterVerticalWide = makePipeline(device, library, @"lensDiffScatterVerticalWideKernel", error);
     next.packGray = makePipeline(device, library, @"lensDiffPackGrayKernel", error);
     next.packRgb = makePipeline(device, library, @"lensDiffPackRgbKernel", error);
     next.resampleRgba = makePipeline(device, library, @"lensDiffResampleRgbaKernel", error);
@@ -2805,6 +4133,7 @@ std::shared_ptr<PipelineBundle> ensurePipelines(id<MTLDevice> device, std::strin
     next.positiveResidual = makePipeline(device, library, @"lensDiffPositiveResidualKernel", error);
     next.ringEnergyPeak = makePipeline(device, library, @"lensDiffRingEnergyPeakKernel", error);
     next.cropKernel = makePipeline(device, library, @"lensDiffCropKernel", error);
+    next.hashBuffer = makePipeline(device, library, @"lensDiffHashBufferKernel", error);
     if (next.buildPupil == nil || next.buildPhase == nil || next.embedComplexPupil == nil ||
         next.bitReverseRows == nil || next.fftRowsStage == nil ||
         next.bitReverseColumns == nil || next.fftColumnsStage == nil ||
@@ -2812,21 +4141,28 @@ std::shared_ptr<PipelineBundle> ensurePipelines(id<MTLDevice> device, std::strin
         next.bitReverseBatched == nil || next.fftBatchedStage == nil || next.scaleComplexBatched == nil || next.copyComplexBatched == nil ||
         next.buildBluesteinChirp == nil || next.buildBluesteinInput == nil ||
         next.multiplyBluesteinSpectra == nil || next.extractBluesteinOutput == nil ||
-        next.decodeSource == nil || next.prepare == nil || next.prepareFromLinear == nil ||
+        next.decodeSource == nil || next.prepare == nil || next.prepareFromLinear == nil || next.decodeAndPrepare == nil ||
         next.convolveRgb == nil || next.convolveScalar == nil ||
         next.padPlaneToComplex == nil || next.padRgbChannelToComplex == nil || next.padRgbToComplexStack == nil ||
         next.scatterKernelToComplex == nil || next.multiplyComplex == nil || next.multiplyComplexBroadcast == nil ||
-        next.multiplyComplexPairsStack == nil || next.replicateComplexStack == nil ||
-        next.extractRealPlane == nil || next.packPlanesToRgba == nil || next.packPlaneTripletsToRgbaStack == nil ||
+        next.multiplyComplexPairsStack == nil || next.multiplySharedDriverStack == nil || next.replicateComplexStack == nil ||
+        next.extractRealPlane == nil || next.padPlaneToRealStride == nil || next.padRgbToRealStrideStack == nil ||
+        next.scatterKernelToRealStride == nil || next.multiplySharedKernelOverStack == nil || next.extractClampRgbR2CStack == nil ||
+        next.repackHalfSpectrum == nil || next.unrepackHalfSpectrum == nil || next.extractClampR2CPlane == nil ||
+        next.packPlanesToRgba == nil || next.packPlaneTripletsToRgbaStack == nil ||
         next.applyShoulder == nil || next.applyShoulderStack == nil ||
         next.combine == nil || next.combineStack == nil ||
-        next.mapSpectral == nil || next.mapSpectralStack == nil || next.composite == nil || next.scaleRgb == nil || next.scaleScalar == nil ||
+        next.mapSpectral == nil || next.mapSpectralStack == nil || next.mapSpectralR2CStack == nil ||
+        next.mapSpectralR2CSplitAccumulate == nil || next.composite == nil || next.compositeToPacked == nil || next.scaleRgb == nil || next.scaleScalar == nil ||
         next.accumulateWeighted == nil || next.accumulateWeightedRgbStack == nil || next.accumulateWeightedPlanesStack == nil || next.creativeFringe == nil ||
+        next.scatterHorizontal == nil || next.scatterVertical == nil ||
+        next.scatterHorizontalWide == nil || next.scatterVerticalWide == nil ||
         next.packGray == nil || next.packRgb == nil || next.resampleRgba == nil || next.resampleGray == nil ||
         next.reduceLuma == nil || next.reduceFloat == nil || next.computeScalarScale == nil || next.computePreserveScale == nil ||
         next.scaleRgbDynamic == nil || next.resampleRawPsf == nil ||
         next.ringSumCount == nil || next.expandMean == nil || next.reshapeKernel == nil ||
-        next.positiveResidual == nil || next.ringEnergyPeak == nil || next.cropKernel == nil) {
+        next.positiveResidual == nil || next.ringEnergyPeak == nil || next.cropKernel == nil ||
+        next.hashBuffer == nil) {
         return nullptr;
     }
 
@@ -2882,6 +4218,19 @@ void dispatch2d(id<MTLComputeCommandEncoder> encoder,
        threadsPerThreadgroup:threads];
 }
 
+void dispatchThreadgroups2d(id<MTLComputeCommandEncoder> encoder,
+                            id<MTLComputePipelineState> pipeline,
+                            int gridWidth,
+                            int gridHeight,
+                            NSUInteger threadsWidth,
+                            NSUInteger threadsHeight) {
+    [encoder setComputePipelineState:pipeline];
+    [encoder dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(std::max(0, gridWidth)),
+                                              static_cast<NSUInteger>(std::max(0, gridHeight)),
+                                              1)
+             threadsPerThreadgroup:MTLSizeMake(threadsWidth, threadsHeight, 1)];
+}
+
 void dispatch1d256(id<MTLComputeCommandEncoder> encoder,
                    id<MTLComputePipelineState> pipeline,
                    NSUInteger count) {
@@ -2905,6 +4254,18 @@ bool commitAndWait(id<MTLCommandBuffer> commandBuffer, std::string* error) {
     return true;
 }
 
+bool finalizeEncodedCommandBuffer(id<MTLCommandBuffer> commandBuffer, bool ok, std::string* error) {
+    if (!ok) {
+        lensDiffMetalVkFFTAbandonCommandBuffer(commandBuffer);
+        return false;
+    }
+    if (!commitAndWait(commandBuffer, error)) {
+        lensDiffMetalVkFFTAbandonCommandBuffer(commandBuffer);
+        return false;
+    }
+    return true;
+}
+
 struct MetalRenderTimingCounters {
     int commandBufferCount = 0;
     int waitCount = 0;
@@ -2915,6 +4276,62 @@ struct MetalRenderTimingCounters {
 id<MTLBuffer> makeSharedBuffer(id<MTLDevice> device, NSUInteger length, std::string* error);
 template <typename ParamsT>
 id<MTLBuffer> makeParamBuffer(id<MTLDevice> device, const ParamsT& params, std::string* error);
+
+// Full-frame content fingerprint computed on the GPU. Shared-storage buffers
+// let the CPU hash them directly, but a stride-sampled CPU hash can miss
+// localized frame changes and falsely hit the persistent source-spectrum
+// cache. Each of 256 threads hashes every 256th float into two 32-bit lanes,
+// so the result covers the whole buffer with ~64 bits of collision resistance
+// without needing GPU atomics or 64-bit integer support.
+std::uint64_t fingerprintBufferGpu(id<MTLDevice> device,
+                                   id<MTLCommandQueue> queue,
+                                   PipelineBundle* pipelines,
+                                   id<MTLBuffer> buffer,
+                                   NSUInteger floatCount,
+                                   std::string* error) {
+    if (device == nil || queue == nil || pipelines == nullptr || buffer == nil ||
+        pipelines->hashBuffer == nil || floatCount == 0) {
+        return 0;
+    }
+    constexpr NSUInteger kHashThreads = 256;
+    id<MTLBuffer> partial = makeSharedBuffer(device, kHashThreads * 2u * sizeof(std::uint32_t), error);
+    if (partial == nil) {
+        return 0;
+    }
+    HashParamsGpu params {};
+    params.valueCount = static_cast<std::uint32_t>(floatCount);
+    id<MTLBuffer> paramsBuffer = makeParamBuffer(device, params, error);
+    if (paramsBuffer == nil) {
+        return 0;
+    }
+    id<MTLCommandBuffer> commandBuffer = [queue commandBuffer];
+    if (commandBuffer == nil) {
+        if (error != nullptr) *error = "metal-hash-command-buffer-failed";
+        return 0;
+    }
+    id<MTLComputeCommandEncoder> encoder = [commandBuffer computeCommandEncoder];
+    if (encoder == nil) {
+        if (error != nullptr) *error = "metal-hash-encoder-failed";
+        return 0;
+    }
+    [encoder setBuffer:buffer offset:0 atIndex:0];
+    [encoder setBuffer:paramsBuffer offset:0 atIndex:1];
+    [encoder setBuffer:partial offset:0 atIndex:2];
+    dispatch1d256(encoder, pipelines->hashBuffer, kHashThreads);
+    [encoder endEncoding];
+    if (!commitAndWait(commandBuffer, error)) {
+        return 0;
+    }
+    const auto* values = static_cast<const std::uint32_t*>(partial.contents);
+    std::uint32_t h1 = 0;
+    std::uint32_t h2 = 0;
+    for (NSUInteger i = 0; i < kHashThreads; ++i) {
+        h1 ^= values[i * 2u] * 16777619u;
+        h2 ^= values[i * 2u + 1u] * 2246822519u;
+    }
+    std::uint64_t hash = (static_cast<std::uint64_t>(h1) << 32) ^ static_cast<std::uint64_t>(h2);
+    return hash != 0 ? hash : 1ull;
+}
 
 enum class PsfBufferSlot : int {
     BaseKernel = 0,
@@ -3340,38 +4757,115 @@ bool encodeBluestein2dFft(id<MTLComputeCommandEncoder> encoder,
     return encodeTransposeComplex(encoder, pipelines, bluesteinOutput, srcSpectrum, size, error);
 }
 
-bool encodeSquareForwardFft(id<MTLCommandBuffer> commandBuffer,
-                            id<MTLComputeCommandEncoder> encoder,
-                            id<MTLBuffer> spectrum,
-                            int size,
-                            std::string* error) {
-    return lensDiffMetalVkFFTEncodeSquare(commandBuffer, encoder, spectrum, size, 1, false, error);
+bool encodeForwardFft(id<MTLCommandBuffer> commandBuffer,
+                      id<MTLComputeCommandEncoder> encoder,
+                      id<MTLBuffer> spectrum,
+                      int paddedWidth,
+                      int paddedHeight,
+                      std::string* error) {
+    return lensDiffMetalVkFFTEncodeRect(commandBuffer, encoder, spectrum, paddedWidth, paddedHeight, 1, false, error);
 }
 
-bool encodeSquareInverseFft(id<MTLCommandBuffer> commandBuffer,
-                            id<MTLComputeCommandEncoder> encoder,
-                            id<MTLBuffer> spectrum,
-                            int size,
-                            std::string* error) {
-    return lensDiffMetalVkFFTEncodeSquare(commandBuffer, encoder, spectrum, size, 1, true, error);
+bool encodeInverseFft(id<MTLCommandBuffer> commandBuffer,
+                      id<MTLComputeCommandEncoder> encoder,
+                      id<MTLBuffer> spectrum,
+                      int paddedWidth,
+                      int paddedHeight,
+                      std::string* error) {
+    return lensDiffMetalVkFFTEncodeRect(commandBuffer, encoder, spectrum, paddedWidth, paddedHeight, 1, true, error);
 }
 
-bool encodeSquareForwardFftStack(id<MTLCommandBuffer> commandBuffer,
-                                 id<MTLComputeCommandEncoder> encoder,
-                                 id<MTLBuffer> spectrum,
-                                 int size,
-                                 int imageCount,
-                                 std::string* error) {
-    return lensDiffMetalVkFFTEncodeSquare(commandBuffer, encoder, spectrum, size, imageCount, false, error);
+bool encodeForwardFftStack(id<MTLCommandBuffer> commandBuffer,
+                           id<MTLComputeCommandEncoder> encoder,
+                           id<MTLBuffer> spectrum,
+                           int paddedWidth,
+                           int paddedHeight,
+                           int imageCount,
+                           std::string* error) {
+    return lensDiffMetalVkFFTEncodeRect(commandBuffer, encoder, spectrum, paddedWidth, paddedHeight, imageCount, false, error);
 }
 
-bool encodeSquareInverseFftStack(id<MTLCommandBuffer> commandBuffer,
-                                 id<MTLComputeCommandEncoder> encoder,
-                                 id<MTLBuffer> spectrum,
-                                 int size,
-                                 int imageCount,
-                                 std::string* error) {
-    return lensDiffMetalVkFFTEncodeSquare(commandBuffer, encoder, spectrum, size, imageCount, true, error);
+bool encodeInverseFftStack(id<MTLCommandBuffer> commandBuffer,
+                           id<MTLComputeCommandEncoder> encoder,
+                           id<MTLBuffer> spectrum,
+                           int paddedWidth,
+                           int paddedHeight,
+                           int imageCount,
+                           std::string* error) {
+    return lensDiffMetalVkFFTEncodeRect(commandBuffer, encoder, spectrum, paddedWidth, paddedHeight, imageCount, true, error);
+}
+
+bool encodeForwardFftR2C(id<MTLCommandBuffer> commandBuffer,
+                         id<MTLComputeCommandEncoder> encoder,
+                         id<MTLBuffer> spectrum,
+                         int paddedWidth,
+                         int paddedHeight,
+                         std::string* error) {
+    return lensDiffMetalVkFFTEncodeRect(commandBuffer, encoder, spectrum, paddedWidth, paddedHeight, 1, false, error, 1);
+}
+
+bool metalSplitFusedEnabled() {
+    const char* value = std::getenv("LENSDIFF_METAL_SPLIT_FUSED");
+    if (value == nullptr || *value == '\0') {
+        return true;
+    }
+    const std::string text(value);
+    return text != "0" && text != "false" && text != "FALSE" && text != "off" && text != "OFF";
+}
+
+bool metalVkfftR2CPerSliceEnabled(int paddedWidth, int paddedHeight) {
+    const char* value = std::getenv("LENSDIFF_METAL_VKFFT_R2C_PER_SLICE");
+    if (value != nullptr && *value != '\0') {
+        const std::string text(value);
+        return text != "0" && text != "false" && text != "FALSE" && text != "off" && text != "OFF";
+    }
+    const std::uint64_t paddedPoints =
+        static_cast<std::uint64_t>(std::max(0, paddedWidth)) *
+        static_cast<std::uint64_t>(std::max(0, paddedHeight));
+    return paddedPoints >= 4000000ULL;
+}
+
+bool encodeMetalR2CStack(id<MTLCommandBuffer> commandBuffer,
+                         id<MTLComputeCommandEncoder> encoder,
+                         id<MTLBuffer> spectrum,
+                         int paddedWidth,
+                         int paddedHeight,
+                         int imageCount,
+                         bool inverse,
+                         std::string* error) {
+    if (imageCount > 1 && metalVkfftR2CPerSliceEnabled(paddedWidth, paddedHeight)) {
+        const std::size_t sliceStrideBytes =
+            (static_cast<std::size_t>(paddedWidth) + 2U) *
+            static_cast<std::size_t>(paddedHeight) * sizeof(float);
+        return lensDiffMetalVkFFTEncodeRectPerSlice(commandBuffer, encoder, spectrum,
+                                                    paddedWidth, paddedHeight, imageCount,
+                                                    sliceStrideBytes, inverse, error, 1);
+    }
+    return lensDiffMetalVkFFTEncodeRect(commandBuffer, encoder, spectrum,
+                                        paddedWidth, paddedHeight, imageCount,
+                                        inverse, error, 1);
+}
+
+bool encodeForwardFftStackR2C(id<MTLCommandBuffer> commandBuffer,
+                              id<MTLComputeCommandEncoder> encoder,
+                              id<MTLBuffer> spectrum,
+                              int paddedWidth,
+                              int paddedHeight,
+                              int imageCount,
+                              std::string* error) {
+    return encodeMetalR2CStack(commandBuffer, encoder, spectrum, paddedWidth, paddedHeight,
+                               imageCount, false, error);
+}
+
+bool encodeInverseFftStackR2C(id<MTLCommandBuffer> commandBuffer,
+                              id<MTLComputeCommandEncoder> encoder,
+                              id<MTLBuffer> spectrum,
+                              int paddedWidth,
+                              int paddedHeight,
+                              int imageCount,
+                              std::string* error) {
+    return encodeMetalR2CStack(commandBuffer, encoder, spectrum, paddedWidth, paddedHeight,
+                               imageCount, true, error);
 }
 
 bool packPlanesToRgbaMetal(id<MTLDevice> device,
@@ -3391,13 +4885,13 @@ bool makeScalarSpectrumMetal(id<MTLDevice> device,
                              id<MTLBuffer> srcPlane,
                              int width,
                              int height,
-                             int paddedSize,
+                             const PaddedFftDims& dims,
                              id<MTLBuffer>* outSpectrum,
                              std::string* error) {
-    const NSUInteger paddedCount = static_cast<NSUInteger>(paddedSize) * static_cast<NSUInteger>(paddedSize);
+    const NSUInteger paddedCount = dims.paddedCount();
     const NSUInteger fftBytes = paddedCount * sizeof(float) * 2u;
     id<MTLBuffer> spectrum = makeSharedBuffer(device, fftBytes, error);
-    const FftImageParamsGpu params {width, height, paddedSize, paddedSize * paddedSize, 1, 0, 0};
+    const FftImageParamsGpu params {width, height, dims.paddedWidth, dims.paddedHeight, static_cast<int>(paddedCount), 1, 0, 0};
     id<MTLBuffer> paramsBuffer = makeParamBuffer(device, params, error);
     if (spectrum == nil || paramsBuffer == nil) {
         return false;
@@ -3408,10 +4902,10 @@ bool makeScalarSpectrumMetal(id<MTLDevice> device,
     [encoder setBuffer:srcPlane offset:0 atIndex:0];
     [encoder setBuffer:spectrum offset:0 atIndex:1];
     [encoder setBuffer:paramsBuffer offset:0 atIndex:2];
-    dispatch2d(encoder, pipelines->padPlaneToComplex, paddedSize, paddedSize);
-    const bool ok = encodeSquareForwardFft(commandBuffer, encoder, spectrum, paddedSize, error);
+    dispatch2d(encoder, pipelines->padPlaneToComplex, dims.paddedWidth, dims.paddedHeight);
+    const bool ok = encodeForwardFft(commandBuffer, encoder, spectrum, dims.paddedWidth, dims.paddedHeight, error);
     [encoder endEncoding];
-    if (!ok || !commitAndWait(commandBuffer, error)) {
+    if (!finalizeEncodedCommandBuffer(commandBuffer, ok, error)) {
         return false;
     }
     *outSpectrum = spectrum;
@@ -3425,13 +4919,13 @@ bool makeRgbChannelSpectrumMetal(id<MTLDevice> device,
                                  int channelIndex,
                                  int width,
                                  int height,
-                                 int paddedSize,
+                                 const PaddedFftDims& dims,
                                  id<MTLBuffer>* outSpectrum,
                                  std::string* error) {
-    const NSUInteger paddedCount = static_cast<NSUInteger>(paddedSize) * static_cast<NSUInteger>(paddedSize);
+    const NSUInteger paddedCount = dims.paddedCount();
     const NSUInteger fftBytes = paddedCount * sizeof(float) * 2u;
     id<MTLBuffer> spectrum = makeSharedBuffer(device, fftBytes, error);
-    const FftImageParamsGpu params {width, height, paddedSize, paddedSize * paddedSize, 1, channelIndex, 0};
+    const FftImageParamsGpu params {width, height, dims.paddedWidth, dims.paddedHeight, static_cast<int>(paddedCount), 1, channelIndex, 0};
     id<MTLBuffer> paramsBuffer = makeParamBuffer(device, params, error);
     if (spectrum == nil || paramsBuffer == nil) {
         return false;
@@ -3442,10 +4936,10 @@ bool makeRgbChannelSpectrumMetal(id<MTLDevice> device,
     [encoder setBuffer:srcImage offset:0 atIndex:0];
     [encoder setBuffer:spectrum offset:0 atIndex:1];
     [encoder setBuffer:paramsBuffer offset:0 atIndex:2];
-    dispatch2d(encoder, pipelines->padRgbChannelToComplex, paddedSize, paddedSize);
-    const bool ok = encodeSquareForwardFft(commandBuffer, encoder, spectrum, paddedSize, error);
+    dispatch2d(encoder, pipelines->padRgbChannelToComplex, dims.paddedWidth, dims.paddedHeight);
+    const bool ok = encodeForwardFft(commandBuffer, encoder, spectrum, dims.paddedWidth, dims.paddedHeight, error);
     [encoder endEncoding];
-    if (!ok || !commitAndWait(commandBuffer, error)) {
+    if (!finalizeEncodedCommandBuffer(commandBuffer, ok, error)) {
         return false;
     }
     *outSpectrum = spectrum;
@@ -3458,13 +4952,13 @@ bool makeRgbSpectraStackMetal(id<MTLDevice> device,
                               id<MTLBuffer> srcImage,
                               int width,
                               int height,
-                              int paddedSize,
+                              const PaddedFftDims& dims,
                               id<MTLBuffer>* outSpectrum,
                               std::string* error) {
-    const NSUInteger paddedCount = static_cast<NSUInteger>(paddedSize) * static_cast<NSUInteger>(paddedSize);
+    const NSUInteger paddedCount = dims.paddedCount();
     const NSUInteger stackBytes = paddedCount * 3u * sizeof(float) * 2u;
     id<MTLBuffer> spectrum = makeSharedBuffer(device, stackBytes, error);
-    const FftImageParamsGpu params {width, height, paddedSize, paddedSize * paddedSize, 3, 0, 0};
+    const FftImageParamsGpu params {width, height, dims.paddedWidth, dims.paddedHeight, static_cast<int>(paddedCount), 3, 0, 0};
     id<MTLBuffer> paramsBuffer = makeParamBuffer(device, params, error);
     if (spectrum == nil || paramsBuffer == nil) {
         return false;
@@ -3475,10 +4969,10 @@ bool makeRgbSpectraStackMetal(id<MTLDevice> device,
     [encoder setBuffer:srcImage offset:0 atIndex:0];
     [encoder setBuffer:spectrum offset:0 atIndex:1];
     [encoder setBuffer:paramsBuffer offset:0 atIndex:2];
-    dispatch2d(encoder, pipelines->padRgbToComplexStack, paddedSize, paddedSize * 3);
-    const bool ok = encodeSquareForwardFftStack(commandBuffer, encoder, spectrum, paddedSize, 3, error);
+    dispatch2d(encoder, pipelines->padRgbToComplexStack, dims.paddedWidth, dims.paddedHeight * 3);
+    const bool ok = encodeForwardFftStack(commandBuffer, encoder, spectrum, dims.paddedWidth, dims.paddedHeight, 3, error);
     [encoder endEncoding];
-    if (!ok || !commitAndWait(commandBuffer, error)) {
+    if (!finalizeEncodedCommandBuffer(commandBuffer, ok, error)) {
         return false;
     }
     *outSpectrum = spectrum;
@@ -3489,17 +4983,17 @@ bool makeKernelSpectrumMetal(id<MTLDevice> device,
                              id<MTLCommandQueue> queue,
                              PipelineBundle* pipelines,
                              const LensDiffKernel& kernel,
-                             int paddedSize,
+                             const PaddedFftDims& dims,
                              id<MTLBuffer>* outSpectrum,
                              std::string* error) {
-    const NSUInteger paddedCount = static_cast<NSUInteger>(paddedSize) * static_cast<NSUInteger>(paddedSize);
+    const NSUInteger paddedCount = dims.paddedCount();
     const NSUInteger fftBytes = paddedCount * sizeof(float) * 2u;
     id<MTLBuffer> kernelValues = makeSharedBufferWithBytes(device,
                                                            kernel.values.data(),
                                                            kernel.values.size() * sizeof(float),
                                                            error);
     id<MTLBuffer> spectrum = makeSharedBuffer(device, fftBytes, error);
-    const FftImageParamsGpu params {0, 0, paddedSize, paddedSize * paddedSize, 1, 0, kernel.size};
+    const FftImageParamsGpu params {0, 0, dims.paddedWidth, dims.paddedHeight, static_cast<int>(paddedCount), 1, 0, kernel.size};
     id<MTLBuffer> paramsBuffer = makeParamBuffer(device, params, error);
     if (kernelValues == nil || spectrum == nil || paramsBuffer == nil) {
         return false;
@@ -3512,9 +5006,9 @@ bool makeKernelSpectrumMetal(id<MTLDevice> device,
     [encoder setBuffer:spectrum offset:0 atIndex:1];
     [encoder setBuffer:paramsBuffer offset:0 atIndex:2];
     dispatch2d(encoder, pipelines->scatterKernelToComplex, kernel.size, kernel.size);
-    const bool ok = encodeSquareForwardFft(commandBuffer, encoder, spectrum, paddedSize, error);
+    const bool ok = encodeForwardFft(commandBuffer, encoder, spectrum, dims.paddedWidth, dims.paddedHeight, error);
     [encoder endEncoding];
-    if (!ok || !commitAndWait(commandBuffer, error)) {
+    if (!finalizeEncodedCommandBuffer(commandBuffer, ok, error)) {
         return false;
     }
     *outSpectrum = spectrum;
@@ -3528,15 +5022,15 @@ bool convolveSpectrumToPlaneMetal(id<MTLDevice> device,
                                   id<MTLBuffer> kernelSpectrum,
                                   int width,
                                   int height,
-                                  int paddedSize,
+                                  const PaddedFftDims& dims,
                                   id<MTLBuffer>* outPlane,
                                   std::string* error) {
-    const NSUInteger paddedCount = static_cast<NSUInteger>(paddedSize) * static_cast<NSUInteger>(paddedSize);
+    const NSUInteger paddedCount = dims.paddedCount();
     const NSUInteger planeCount = static_cast<NSUInteger>(width) * static_cast<NSUInteger>(height);
     const NSUInteger fftBytes = paddedCount * sizeof(float) * 2u;
     id<MTLBuffer> tempSpectrum = makeSharedBuffer(device, fftBytes, error);
     id<MTLBuffer> plane = makeSharedBuffer(device, planeCount * sizeof(float), error);
-    const FftImageParamsGpu params {width, height, paddedSize, paddedSize * paddedSize, 1, 0, 0};
+    const FftImageParamsGpu params {width, height, dims.paddedWidth, dims.paddedHeight, static_cast<int>(paddedCount), 1, 0, 0};
     id<MTLBuffer> paramsBuffer = makeParamBuffer(device, params, error);
     if (tempSpectrum == nil || plane == nil || paramsBuffer == nil) {
         return false;
@@ -3548,13 +5042,13 @@ bool convolveSpectrumToPlaneMetal(id<MTLDevice> device,
     [encoder setBuffer:kernelSpectrum offset:0 atIndex:1];
     [encoder setBuffer:tempSpectrum offset:0 atIndex:2];
     dispatch1d256(encoder, pipelines->multiplyComplex, paddedCount);
-    const bool ok = encodeSquareInverseFft(commandBuffer, encoder, tempSpectrum, paddedSize, error);
+    const bool ok = encodeInverseFft(commandBuffer, encoder, tempSpectrum, dims.paddedWidth, dims.paddedHeight, error);
     [encoder setBuffer:tempSpectrum offset:0 atIndex:0];
     [encoder setBuffer:plane offset:0 atIndex:1];
     [encoder setBuffer:paramsBuffer offset:0 atIndex:2];
     dispatch2d(encoder, pipelines->extractRealPlane, width, height);
     [encoder endEncoding];
-    if (!ok || !commitAndWait(commandBuffer, error)) {
+    if (!finalizeEncodedCommandBuffer(commandBuffer, ok, error)) {
         return false;
     }
     *outPlane = plane;
@@ -3568,10 +5062,10 @@ bool convolveRgbSpectrumStackToImageMetal(id<MTLDevice> device,
                                           id<MTLBuffer> kernelSpectrum,
                                           int width,
                                           int height,
-                                          int paddedSize,
+                                          const PaddedFftDims& dims,
                                           id<MTLBuffer>* outImage,
                                           std::string* error) {
-    const NSUInteger paddedCount = static_cast<NSUInteger>(paddedSize) * static_cast<NSUInteger>(paddedSize);
+    const NSUInteger paddedCount = dims.paddedCount();
     const NSUInteger stackBytes = paddedCount * 3u * sizeof(float) * 2u;
     const NSUInteger planeCount = static_cast<NSUInteger>(width) * static_cast<NSUInteger>(height);
     id<MTLBuffer> tempSpectrum = makeSharedBuffer(device, stackBytes, error);
@@ -3580,7 +5074,7 @@ bool convolveRgbSpectrumStackToImageMetal(id<MTLDevice> device,
     id<MTLBuffer> bPlane = makeSharedBuffer(device, planeCount * sizeof(float), error);
     const BatchFftParamsGpu batchParams {static_cast<int>(paddedCount), 0, static_cast<int>(paddedCount), 3};
     id<MTLBuffer> batchParamsBuffer = makeParamBuffer(device, batchParams, error);
-    const FftImageParamsGpu planeParams {width, height, paddedSize, paddedSize * paddedSize, 3, 0, 0};
+    const FftImageParamsGpu planeParams {width, height, dims.paddedWidth, dims.paddedHeight, static_cast<int>(paddedCount), 3, 0, 0};
     id<MTLBuffer> planeParamsBuffer = makeParamBuffer(device, planeParams, error);
     if (tempSpectrum == nil || rPlane == nil || gPlane == nil || bPlane == nil ||
         batchParamsBuffer == nil || planeParamsBuffer == nil) {
@@ -3589,12 +5083,12 @@ bool convolveRgbSpectrumStackToImageMetal(id<MTLDevice> device,
 
     id<MTLCommandBuffer> commandBuffer = [queue commandBuffer];
     id<MTLComputeCommandEncoder> encoder = [commandBuffer computeCommandEncoder];
-    [encoder setBuffer:imageSpectrumStack offset:0 atIndex:0];
-    [encoder setBuffer:kernelSpectrum offset:0 atIndex:1];
+    [encoder setBuffer:kernelSpectrum offset:0 atIndex:0];
+    [encoder setBuffer:imageSpectrumStack offset:0 atIndex:1];
     [encoder setBuffer:tempSpectrum offset:0 atIndex:2];
     [encoder setBuffer:batchParamsBuffer offset:0 atIndex:3];
-    dispatch2d(encoder, pipelines->multiplyComplexBroadcast, static_cast<int>(paddedCount), 3);
-    const bool ok = encodeSquareInverseFftStack(commandBuffer, encoder, tempSpectrum, paddedSize, 3, error);
+    dispatch1d256(encoder, pipelines->multiplySharedDriverStack, paddedCount);
+    const bool ok = encodeInverseFftStack(commandBuffer, encoder, tempSpectrum, dims.paddedWidth, dims.paddedHeight, 3, error);
     [encoder setBuffer:tempSpectrum offset:0 atIndex:0];
     [encoder setBuffer:rPlane offset:0 atIndex:1];
     [encoder setBuffer:planeParamsBuffer offset:0 atIndex:2];
@@ -3608,10 +5102,436 @@ bool convolveRgbSpectrumStackToImageMetal(id<MTLDevice> device,
     [encoder setBuffer:planeParamsBuffer offset:0 atIndex:2];
     dispatch2d(encoder, pipelines->extractRealPlane, width, height);
     [encoder endEncoding];
-    if (!ok || !commitAndWait(commandBuffer, error)) {
+    if (!finalizeEncodedCommandBuffer(commandBuffer, ok, error)) {
         return false;
     }
     return packPlanesToRgbaMetal(device, queue, pipelines, rPlane, gPlane, bPlane, width, height, outImage, error);
+}
+
+// Stacked field convolution for Mono: every zone's kernel spectrum is
+// replicated across the 3 RGB slices and the single source spectrum is
+// replicated across zones, so all zoneCount * 3 convolutions share one
+// batched inverse and one command buffer (the CUDA stacked field path).
+// Output is a single buffer holding zoneCount RGBA images, in zone order.
+bool convolveRgbFieldStackMetal(id<MTLDevice> device,
+                                id<MTLCommandQueue> queue,
+                                PipelineBundle* pipelines,
+                                id<MTLBuffer> imageSpectrumStack,
+                                const std::vector<id<MTLBuffer>>& kernelSpectra,
+                                int width,
+                                int height,
+                                const PaddedFftDims& dims,
+                                id<MTLBuffer>* outZoneStack,
+                                std::string* error) {
+    if (outZoneStack == nullptr) {
+        return false;
+    }
+    const int zoneCount = static_cast<int>(kernelSpectra.size());
+    if (zoneCount <= 0) {
+        return false;
+    }
+    const NSUInteger paddedCount = dims.paddedCount();
+    const NSUInteger sliceBytes = paddedCount * sizeof(float) * 2u;
+    const NSUInteger planeCount = static_cast<NSUInteger>(width) * static_cast<NSUInteger>(height);
+    const int batchCount = zoneCount * 3;
+    const NSUInteger stackBytes = sliceBytes * static_cast<NSUInteger>(batchCount);
+    id<MTLBuffer> sourceStack = makeSharedBuffer(device, stackBytes, error);
+    id<MTLBuffer> kernelStack = makeSharedBuffer(device, stackBytes, error);
+    id<MTLBuffer> tempSpectrum = makeSharedBuffer(device, stackBytes, error);
+    id<MTLBuffer> planeStack = makeSharedBuffer(device, planeCount * static_cast<NSUInteger>(batchCount) * sizeof(float), error);
+    id<MTLBuffer> zoneStack = makeSharedBuffer(device, planeCount * static_cast<NSUInteger>(zoneCount) * 4u * sizeof(float), error);
+    if (sourceStack == nil || kernelStack == nil || tempSpectrum == nil || planeStack == nil || zoneStack == nil) {
+        return false;
+    }
+    for (int zone = 0; zone < zoneCount; ++zone) {
+        if (kernelSpectra[static_cast<std::size_t>(zone)] == nil) {
+            return false;
+        }
+        for (int channel = 0; channel < 3; ++channel) {
+            const NSUInteger slice = static_cast<NSUInteger>(zone * 3 + channel);
+            std::memcpy(static_cast<char*>(sourceStack.contents) + sliceBytes * slice,
+                        static_cast<const char*>(imageSpectrumStack.contents) + sliceBytes * static_cast<NSUInteger>(channel),
+                        sliceBytes);
+            std::memcpy(static_cast<char*>(kernelStack.contents) + sliceBytes * slice,
+                        kernelSpectra[static_cast<std::size_t>(zone)].contents,
+                        sliceBytes);
+        }
+    }
+    const BatchFftParamsGpu batchParams {static_cast<int>(paddedCount), 0, static_cast<int>(paddedCount), batchCount};
+    id<MTLBuffer> batchParamsBuffer = makeParamBuffer(device, batchParams, error);
+    const FftImageParamsGpu planeParams {width, height, dims.paddedWidth, dims.paddedHeight,
+                                         static_cast<int>(paddedCount), batchCount, 0, 0};
+    id<MTLBuffer> planeParamsBuffer = makeParamBuffer(device, planeParams, error);
+    const StackImageParamsGpu stackParams {width, height, zoneCount, static_cast<int>(planeCount)};
+    id<MTLBuffer> stackParamsBuffer = makeParamBuffer(device, stackParams, error);
+    if (batchParamsBuffer == nil || planeParamsBuffer == nil || stackParamsBuffer == nil) {
+        return false;
+    }
+    id<MTLCommandBuffer> commandBuffer = [queue commandBuffer];
+    id<MTLComputeCommandEncoder> encoder = [commandBuffer computeCommandEncoder];
+    [encoder setBuffer:sourceStack offset:0 atIndex:0];
+    [encoder setBuffer:kernelStack offset:0 atIndex:1];
+    [encoder setBuffer:tempSpectrum offset:0 atIndex:2];
+    [encoder setBuffer:batchParamsBuffer offset:0 atIndex:3];
+    dispatch2d(encoder, pipelines->multiplyComplexPairsStack, static_cast<int>(paddedCount), batchCount);
+    const bool ok = encodeInverseFftStack(commandBuffer, encoder, tempSpectrum, dims.paddedWidth, dims.paddedHeight, batchCount, error);
+    for (int slice = 0; slice < batchCount; ++slice) {
+        [encoder setBuffer:tempSpectrum offset:sliceBytes * static_cast<NSUInteger>(slice) atIndex:0];
+        [encoder setBuffer:planeStack offset:planeCount * static_cast<NSUInteger>(slice) * sizeof(float) atIndex:1];
+        [encoder setBuffer:planeParamsBuffer offset:0 atIndex:2];
+        dispatch2d(encoder, pipelines->extractRealPlane, width, height);
+    }
+    [encoder setBuffer:planeStack offset:0 atIndex:0];
+    [encoder setBuffer:zoneStack offset:0 atIndex:1];
+    [encoder setBuffer:stackParamsBuffer offset:0 atIndex:2];
+    dispatch2d(encoder, pipelines->packPlaneTripletsToRgbaStack, width, height * zoneCount);
+    [encoder endEncoding];
+    if (!finalizeEncodedCommandBuffer(commandBuffer, ok, error)) {
+        return false;
+    }
+    *outZoneStack = zoneStack;
+    return true;
+}
+
+// VkFFT R2C driver spectrum: pad into a stride-(paddedWidth + 2)
+// real plane and transform in place. That stride equals 2 * halfWidth
+// floats, so the work buffer is already the contiguous half-width
+// complex layout the multiply kernel expects (no unrepack copy).
+bool makeScalarSpectrumVkFFTR2CMetal(id<MTLDevice> device,
+                                     id<MTLCommandQueue> queue,
+                                     PipelineBundle* pipelines,
+                                     id<MTLBuffer> srcPlane,
+                                     int width,
+                                     int height,
+                                     const PaddedFftDims& dims,
+                                     id<MTLBuffer>* outSpectrum,
+                                     std::string* error) {
+    const int halfWidth = dims.paddedWidth / 2 + 1;
+    const NSUInteger workBytes = static_cast<NSUInteger>(dims.paddedWidth + 2) *
+                                 static_cast<NSUInteger>(dims.paddedHeight) * sizeof(float);
+    id<MTLBuffer> work = makeSharedBuffer(device, workBytes, error);
+    const R2CParamsGpu params {width, height, dims.paddedWidth, dims.paddedHeight, dims.paddedWidth + 2, halfWidth, 0, 0.0f};
+    id<MTLBuffer> paramsBuffer = makeParamBuffer(device, params, error);
+    if (work == nil || paramsBuffer == nil) {
+        return false;
+    }
+    id<MTLCommandBuffer> commandBuffer = [queue commandBuffer];
+    id<MTLComputeCommandEncoder> encoder = [commandBuffer computeCommandEncoder];
+    [encoder setBuffer:srcPlane offset:0 atIndex:0];
+    [encoder setBuffer:work offset:0 atIndex:1];
+    [encoder setBuffer:paramsBuffer offset:0 atIndex:2];
+    dispatch2d(encoder, pipelines->padPlaneToRealStride, dims.paddedWidth, dims.paddedHeight);
+    const bool ok = encodeForwardFftR2C(commandBuffer, encoder, work, dims.paddedWidth, dims.paddedHeight, error);
+    [encoder endEncoding];
+    if (!finalizeEncodedCommandBuffer(commandBuffer, ok, error)) {
+        return false;
+    }
+    *outSpectrum = work;
+    return true;
+}
+
+bool makeKernelSpectrumVkFFTR2CMetal(id<MTLDevice> device,
+                                     id<MTLCommandQueue> queue,
+                                     PipelineBundle* pipelines,
+                                     const LensDiffKernel& kernel,
+                                     const PaddedFftDims& dims,
+                                     id<MTLBuffer>* outSpectrum,
+                                     std::string* error) {
+    const int halfWidth = dims.paddedWidth / 2 + 1;
+    const NSUInteger workBytes = static_cast<NSUInteger>(dims.paddedWidth + 2) *
+                                 static_cast<NSUInteger>(dims.paddedHeight) * sizeof(float);
+    id<MTLBuffer> kernelValues = makeSharedBufferWithBytes(device, kernel.values.data(),
+                                                           kernel.values.size() * sizeof(float), error);
+    id<MTLBuffer> work = makeSharedBuffer(device, workBytes, error);
+    const R2CParamsGpu params {0, 0, dims.paddedWidth, dims.paddedHeight, dims.paddedWidth + 2, halfWidth,
+                               kernel.size, 0.0f};
+    id<MTLBuffer> paramsBuffer = makeParamBuffer(device, params, error);
+    if (kernelValues == nil || work == nil || paramsBuffer == nil) {
+        return false;
+    }
+    std::memset(work.contents, 0, workBytes);
+    id<MTLCommandBuffer> commandBuffer = [queue commandBuffer];
+    id<MTLComputeCommandEncoder> encoder = [commandBuffer computeCommandEncoder];
+    [encoder setBuffer:kernelValues offset:0 atIndex:0];
+    [encoder setBuffer:work offset:0 atIndex:1];
+    [encoder setBuffer:paramsBuffer offset:0 atIndex:2];
+    dispatch2d(encoder, pipelines->scatterKernelToRealStride, kernel.size, kernel.size);
+    const bool ok = encodeForwardFftR2C(commandBuffer, encoder, work, dims.paddedWidth, dims.paddedHeight, error);
+    [encoder endEncoding];
+    if (!finalizeEncodedCommandBuffer(commandBuffer, ok, error)) {
+        return false;
+    }
+    *outSpectrum = work;
+    return true;
+}
+
+// Multiply driver x kernel stacks at half width directly into the
+// VkFFT R2C work layout (same byte layout as the contiguous half
+// spectrum, slice-major), inverse each slice in place, then run the
+// fused extract+map kernel that reads the clamped frame region straight
+// out of the padded work stack and writes RGBA (no per-bin planes).
+// Mono RGB fast path: half-width VkFFT R2C over the three redistributed
+// channels with one cached monochrome kernel spectrum, shared-kernel
+// multiply, batched inverse, and a fused extract to RGBA.
+bool convolveMonoRgbVkFFTR2CToImageMetal(id<MTLDevice> device,
+                                         id<MTLCommandQueue> queue,
+                                         PipelineBundle* pipelines,
+                                         id<MTLBuffer> rgbSource,
+                                         id<MTLBuffer> kernelSpectrum,
+                                         int width,
+                                         int height,
+                                         const PaddedFftDims& dims,
+                                         float shoulder,
+                                         id<MTLBuffer>* outImage,
+                                         std::string* error) {
+    if (outImage == nullptr) {
+        return false;
+    }
+    const int halfWidth = dims.paddedWidth / 2 + 1;
+    const NSUInteger halfCount = static_cast<NSUInteger>(halfWidth) *
+                                 static_cast<NSUInteger>(dims.paddedHeight);
+    const NSUInteger rowStrideFloats = static_cast<NSUInteger>(dims.paddedWidth + 2);
+    const NSUInteger sliceStrideFloats = rowStrideFloats * static_cast<NSUInteger>(dims.paddedHeight);
+    const NSUInteger planeCount = static_cast<NSUInteger>(width) * static_cast<NSUInteger>(height);
+    id<MTLBuffer> workStack = makeSharedBuffer(device, sliceStrideFloats * 3u * sizeof(float), error);
+    id<MTLBuffer> image = makeSharedBuffer(device, planeCount * 4u * sizeof(float), error);
+    const RgbR2CParamsGpu params {width, height, dims.paddedWidth, dims.paddedHeight,
+                                  static_cast<int>(rowStrideFloats),
+                                  static_cast<int>(sliceStrideFloats),
+                                  1.0f / static_cast<float>(dims.paddedWidth * dims.paddedHeight),
+                                  shoulder};
+    id<MTLBuffer> paramsBuffer = makeParamBuffer(device, params, error);
+    const BatchFftParamsGpu batchParams {static_cast<int>(halfCount), 0,
+                                         static_cast<int>(halfCount), 3};
+    id<MTLBuffer> batchParamsBuffer = makeParamBuffer(device, batchParams, error);
+    if (workStack == nil || image == nil || paramsBuffer == nil || batchParamsBuffer == nil) {
+        return false;
+    }
+    id<MTLCommandBuffer> commandBuffer = [queue commandBuffer];
+    id<MTLComputeCommandEncoder> encoder = [commandBuffer computeCommandEncoder];
+    [encoder setBuffer:rgbSource offset:0 atIndex:0];
+    [encoder setBuffer:workStack offset:0 atIndex:1];
+    [encoder setBuffer:paramsBuffer offset:0 atIndex:2];
+    dispatch2d(encoder, pipelines->padRgbToRealStrideStack,
+               static_cast<int>(rowStrideFloats), dims.paddedHeight * 3);
+    const bool forwardOk = encodeForwardFftStackR2C(commandBuffer, encoder, workStack,
+                                                    dims.paddedWidth, dims.paddedHeight, 3, error);
+    [encoder setBuffer:kernelSpectrum offset:0 atIndex:0];
+    [encoder setBuffer:workStack offset:0 atIndex:1];
+    [encoder setBuffer:batchParamsBuffer offset:0 atIndex:2];
+    dispatch1d256(encoder, pipelines->multiplySharedKernelOverStack, halfCount);
+    const bool inverseOk = encodeInverseFftStackR2C(commandBuffer, encoder, workStack,
+                                                    dims.paddedWidth, dims.paddedHeight, 3, error);
+    [encoder setBuffer:workStack offset:0 atIndex:0];
+    [encoder setBuffer:image offset:0 atIndex:1];
+    [encoder setBuffer:paramsBuffer offset:0 atIndex:2];
+    dispatch2d(encoder, pipelines->extractClampRgbR2CStack, width, height);
+    [encoder endEncoding];
+    if (!finalizeEncodedCommandBuffer(commandBuffer, forwardOk && inverseOk, error)) {
+        return false;
+    }
+    *outImage = image;
+    return true;
+}
+
+bool convolveScalarSpectrumVkFFTR2CToImageMetal(id<MTLDevice> device,
+                                                id<MTLCommandQueue> queue,
+                                                PipelineBundle* pipelines,
+                                                id<MTLBuffer> imageSpectrum,
+                                                const std::vector<id<MTLBuffer>>& kernelSpectra,
+                                                int width,
+                                                int height,
+                                                const PaddedFftDims& dims,
+                                                const SpectralMapParamsGpu& mapParams,
+                                                id<MTLBuffer>* outImage,
+                                                std::string* error) {
+    if (outImage == nullptr) {
+        return false;
+    }
+    const int activeBins = std::min<int>(static_cast<int>(kernelSpectra.size()), kLensDiffMaxSpectralBins);
+    if (activeBins <= 0) {
+        return false;
+    }
+    const int halfWidth = dims.paddedWidth / 2 + 1;
+    const NSUInteger halfCount = static_cast<NSUInteger>(halfWidth) * static_cast<NSUInteger>(dims.paddedHeight);
+    const NSUInteger workSliceFloats = static_cast<NSUInteger>(dims.paddedWidth + 2) *
+                                       static_cast<NSUInteger>(dims.paddedHeight);
+    const NSUInteger spectrumSliceBytes = halfCount * sizeof(float) * 2u;
+    const NSUInteger stackBytes = spectrumSliceBytes * static_cast<NSUInteger>(activeBins);
+    const NSUInteger planeCount = static_cast<NSUInteger>(width) * static_cast<NSUInteger>(height);
+    id<MTLBuffer> kernelSpectrumStack = makeSharedBuffer(device, stackBytes, error);
+    id<MTLBuffer> workStack = makeSharedBuffer(device, workSliceFloats * static_cast<NSUInteger>(activeBins) * sizeof(float), error);
+    id<MTLBuffer> image = makeSharedBuffer(device, planeCount * 4u * sizeof(float), error);
+    if (kernelSpectrumStack == nil || workStack == nil || image == nil) {
+        return false;
+    }
+    for (int i = 0; i < activeBins; ++i) {
+        if (kernelSpectra[static_cast<std::size_t>(i)] == nil) {
+            return false;
+        }
+        std::memcpy(static_cast<char*>(kernelSpectrumStack.contents) + spectrumSliceBytes * static_cast<NSUInteger>(i),
+                    kernelSpectra[static_cast<std::size_t>(i)].contents,
+                    spectrumSliceBytes);
+    }
+    const BatchFftParamsGpu batchParams {static_cast<int>(halfCount), 0, static_cast<int>(halfCount), activeBins};
+    id<MTLBuffer> batchParamsBuffer = makeParamBuffer(device, batchParams, error);
+    SpectralR2CMapParamsGpu r2cMapParams {};
+    r2cMapParams.width = width;
+    r2cMapParams.height = height;
+    r2cMapParams.binCount = mapParams.binCount;
+    r2cMapParams.activeBins = activeBins;
+    r2cMapParams.chromaticAffectsLuma = mapParams.chromaticAffectsLuma;
+    r2cMapParams.rowStrideFloats = dims.paddedWidth + 2;
+    r2cMapParams.sliceStrideFloats = static_cast<int>(workSliceFloats);
+    r2cMapParams.scale = 1.0f / static_cast<float>(dims.paddedWidth * dims.paddedHeight);
+    r2cMapParams.spectrumForce = mapParams.spectrumForce;
+    r2cMapParams.spectrumSaturation = mapParams.spectrumSaturation;
+    for (int i = 0; i < kLensDiffMaxSpectralBins * 3; ++i) {
+        r2cMapParams.naturalMatrix[i] = mapParams.naturalMatrix[i];
+        r2cMapParams.styleMatrix[i] = mapParams.styleMatrix[i];
+    }
+    id<MTLBuffer> r2cMapParamsBuffer = makeParamBuffer(device, r2cMapParams, error);
+    if (batchParamsBuffer == nil || r2cMapParamsBuffer == nil) {
+        return false;
+    }
+    id<MTLCommandBuffer> commandBuffer = [queue commandBuffer];
+    id<MTLComputeCommandEncoder> encoder = [commandBuffer computeCommandEncoder];
+    [encoder setBuffer:imageSpectrum offset:0 atIndex:0];
+    [encoder setBuffer:kernelSpectrumStack offset:0 atIndex:1];
+    [encoder setBuffer:workStack offset:0 atIndex:2];
+    [encoder setBuffer:batchParamsBuffer offset:0 atIndex:3];
+    dispatch1d256(encoder, pipelines->multiplySharedDriverStack, halfCount);
+    const bool ok = encodeInverseFftStackR2C(commandBuffer, encoder, workStack, dims.paddedWidth,
+                                             dims.paddedHeight, activeBins, error);
+    [encoder setBuffer:workStack offset:0 atIndex:0];
+    [encoder setBuffer:image offset:0 atIndex:1];
+    [encoder setBuffer:r2cMapParamsBuffer offset:0 atIndex:2];
+    dispatch2d(encoder, pipelines->mapSpectralR2CStack, width, height);
+    [encoder endEncoding];
+    if (!finalizeEncodedCommandBuffer(commandBuffer, ok, error)) {
+        return false;
+    }
+    *outImage = image;
+    return true;
+}
+
+bool convolveScalarSpectrumVkFFTR2CSplitAccumulateMetal(
+        id<MTLDevice> device,
+        id<MTLCommandQueue> queue,
+        PipelineBundle* pipelines,
+        id<MTLBuffer> imageSpectrum,
+        const std::vector<id<MTLBuffer>>& coreKernelSpectra,
+        const std::vector<id<MTLBuffer>>& structureKernelSpectra,
+        int width,
+        int height,
+        const PaddedFftDims& dims,
+        const SpectralMapParamsGpu& mapParams,
+        const LensDiffParams& lensParams,
+        int zoneX,
+        int zoneY,
+        id<MTLBuffer> dstEffect,
+        id<MTLBuffer> dstCore,
+        id<MTLBuffer> dstStructure,
+        std::string* error) {
+    const int activeBins = std::min<int>(static_cast<int>(coreKernelSpectra.size()), kLensDiffMaxSpectralBins);
+    if (activeBins <= 0 ||
+        static_cast<int>(structureKernelSpectra.size()) < activeBins ||
+        imageSpectrum == nil || dstEffect == nil) {
+        return false;
+    }
+    const bool writeCore = dstCore != nil;
+    const bool writeStructure = dstStructure != nil;
+    id<MTLBuffer> coreTarget = writeCore ? dstCore : dstEffect;
+    id<MTLBuffer> structureTarget = writeStructure ? dstStructure : dstEffect;
+    const int totalSlices = activeBins * 2;
+    const int halfWidth = dims.paddedWidth / 2 + 1;
+    const NSUInteger halfCount = static_cast<NSUInteger>(halfWidth) *
+                                 static_cast<NSUInteger>(dims.paddedHeight);
+    const NSUInteger workSliceFloats = static_cast<NSUInteger>(dims.paddedWidth + 2) *
+                                       static_cast<NSUInteger>(dims.paddedHeight);
+    const NSUInteger spectrumSliceBytes = halfCount * sizeof(float) * 2u;
+    const NSUInteger stackBytes = spectrumSliceBytes * static_cast<NSUInteger>(totalSlices);
+    id<MTLBuffer> kernelSpectrumStack = makeSharedBuffer(device, stackBytes, error);
+    id<MTLBuffer> workStack = makeSharedBuffer(
+        device, workSliceFloats * static_cast<NSUInteger>(totalSlices) * sizeof(float), error);
+    if (kernelSpectrumStack == nil || workStack == nil) {
+        return false;
+    }
+    for (int i = 0; i < activeBins; ++i) {
+        id<MTLBuffer> coreSpectrum = coreKernelSpectra[static_cast<std::size_t>(i)];
+        id<MTLBuffer> structureSpectrum = structureKernelSpectra[static_cast<std::size_t>(i)];
+        if (coreSpectrum == nil || structureSpectrum == nil) {
+            return false;
+        }
+        std::memcpy(static_cast<char*>(kernelSpectrumStack.contents) +
+                        spectrumSliceBytes * static_cast<NSUInteger>(i),
+                    coreSpectrum.contents,
+                    spectrumSliceBytes);
+        std::memcpy(static_cast<char*>(kernelSpectrumStack.contents) +
+                        spectrumSliceBytes * static_cast<NSUInteger>(activeBins + i),
+                    structureSpectrum.contents,
+                    spectrumSliceBytes);
+    }
+    const BatchFftParamsGpu batchParams {
+        static_cast<int>(halfCount), 0, static_cast<int>(halfCount), totalSlices
+    };
+    id<MTLBuffer> batchParamsBuffer = makeParamBuffer(device, batchParams, error);
+    SpectralR2CSplitParamsGpu splitParams {};
+    splitParams.width = width;
+    splitParams.height = height;
+    splitParams.binCount = mapParams.binCount;
+    splitParams.activeBins = activeBins;
+    splitParams.chromaticAffectsLuma = mapParams.chromaticAffectsLuma;
+    splitParams.rowStrideFloats = dims.paddedWidth + 2;
+    splitParams.sliceStrideFloats = static_cast<int>(workSliceFloats);
+    splitParams.zoneX = zoneX;
+    splitParams.zoneY = zoneY;
+    splitParams.regionX = 0;
+    splitParams.regionY = 0;
+    splitParams.regionWidth = width;
+    splitParams.regionHeight = height;
+    splitParams.scale = 1.0f / static_cast<float>(dims.paddedWidth * dims.paddedHeight);
+    splitParams.spectrumForce = mapParams.spectrumForce;
+    splitParams.spectrumSaturation = mapParams.spectrumSaturation;
+    splitParams.coreShoulder = static_cast<float>(lensParams.coreShoulder);
+    splitParams.structureShoulder = static_cast<float>(lensParams.structureShoulder);
+    splitParams.coreGain = static_cast<float>(std::max(0.0, lensParams.coreGain));
+    splitParams.structureGain = static_cast<float>(std::max(0.0, lensParams.structureGain));
+    splitParams.writeCore = writeCore ? 1 : 0;
+    splitParams.writeStructure = writeStructure ? 1 : 0;
+    for (int i = 0; i < kLensDiffMaxSpectralBins * 3; ++i) {
+        splitParams.naturalMatrix[i] = mapParams.naturalMatrix[i];
+        splitParams.styleMatrix[i] = mapParams.styleMatrix[i];
+    }
+    id<MTLBuffer> splitParamsBuffer = makeParamBuffer(device, splitParams, error);
+    if (batchParamsBuffer == nil || splitParamsBuffer == nil) {
+        return false;
+    }
+    id<MTLCommandBuffer> commandBuffer = [queue commandBuffer];
+    id<MTLComputeCommandEncoder> encoder = [commandBuffer computeCommandEncoder];
+    if (commandBuffer == nil || encoder == nil) {
+        if (error) *error = "metal-split-r2c-command-buffer-failed";
+        return false;
+    }
+    [encoder setBuffer:imageSpectrum offset:0 atIndex:0];
+    [encoder setBuffer:kernelSpectrumStack offset:0 atIndex:1];
+    [encoder setBuffer:workStack offset:0 atIndex:2];
+    [encoder setBuffer:batchParamsBuffer offset:0 atIndex:3];
+    dispatch1d256(encoder, pipelines->multiplySharedDriverStack, halfCount);
+    const bool ok = encodeInverseFftStackR2C(commandBuffer, encoder, workStack,
+                                             dims.paddedWidth, dims.paddedHeight,
+                                             totalSlices, error);
+    [encoder setBuffer:workStack offset:0 atIndex:0];
+    [encoder setBuffer:dstEffect offset:0 atIndex:1];
+    [encoder setBuffer:coreTarget offset:0 atIndex:2];
+    [encoder setBuffer:structureTarget offset:0 atIndex:3];
+    [encoder setBuffer:splitParamsBuffer offset:0 atIndex:4];
+    dispatch2d(encoder, pipelines->mapSpectralR2CSplitAccumulate, width, height);
+    [encoder endEncoding];
+    if (!finalizeEncodedCommandBuffer(commandBuffer, ok, error)) {
+        return false;
+    }
+    return true;
 }
 
 bool convolveScalarSpectrumToPlanesStackMetal(id<MTLDevice> device,
@@ -3621,7 +5541,7 @@ bool convolveScalarSpectrumToPlanesStackMetal(id<MTLDevice> device,
                                               const std::vector<id<MTLBuffer>>& kernelSpectra,
                                               int width,
                                               int height,
-                                              int paddedSize,
+                                              const PaddedFftDims& dims,
                                               std::array<id<MTLBuffer>, kLensDiffMaxSpectralBins>* outPlanes,
                                               std::string* error) {
     if (outPlanes == nullptr) {
@@ -3631,7 +5551,7 @@ bool convolveScalarSpectrumToPlanesStackMetal(id<MTLDevice> device,
     if (activeBins <= 0) {
         return false;
     }
-    const NSUInteger paddedCount = static_cast<NSUInteger>(paddedSize) * static_cast<NSUInteger>(paddedSize);
+    const NSUInteger paddedCount = dims.paddedCount();
     const NSUInteger planeCount = static_cast<NSUInteger>(width) * static_cast<NSUInteger>(height);
     const NSUInteger spectrumSliceBytes = paddedCount * sizeof(float) * 2u;
     const NSUInteger stackBytes = spectrumSliceBytes * static_cast<NSUInteger>(activeBins);
@@ -3639,7 +5559,7 @@ bool convolveScalarSpectrumToPlanesStackMetal(id<MTLDevice> device,
     id<MTLBuffer> tempSpectrum = makeSharedBuffer(device, stackBytes, error);
     const BatchFftParamsGpu batchParams {static_cast<int>(paddedCount), 0, static_cast<int>(paddedCount), activeBins};
     id<MTLBuffer> batchParamsBuffer = makeParamBuffer(device, batchParams, error);
-    const FftImageParamsGpu planeParams {width, height, paddedSize, paddedSize * paddedSize, 1, 0, 0};
+    const FftImageParamsGpu planeParams {width, height, dims.paddedWidth, dims.paddedHeight, static_cast<int>(paddedCount), 1, 0, 0};
     id<MTLBuffer> planeParamsBuffer = makeParamBuffer(device, planeParams, error);
     if (kernelSpectrumStack == nil || tempSpectrum == nil ||
         batchParamsBuffer == nil || planeParamsBuffer == nil) {
@@ -3660,12 +5580,12 @@ bool convolveScalarSpectrumToPlanesStackMetal(id<MTLDevice> device,
 
     id<MTLCommandBuffer> commandBuffer = [queue commandBuffer];
     id<MTLComputeCommandEncoder> encoder = [commandBuffer computeCommandEncoder];
-    [encoder setBuffer:kernelSpectrumStack offset:0 atIndex:0];
-    [encoder setBuffer:imageSpectrum offset:0 atIndex:1];
+    [encoder setBuffer:imageSpectrum offset:0 atIndex:0];
+    [encoder setBuffer:kernelSpectrumStack offset:0 atIndex:1];
     [encoder setBuffer:tempSpectrum offset:0 atIndex:2];
     [encoder setBuffer:batchParamsBuffer offset:0 atIndex:3];
-    dispatch2d(encoder, pipelines->multiplyComplexBroadcast, static_cast<int>(paddedCount), activeBins);
-    const bool ok = encodeSquareInverseFftStack(commandBuffer, encoder, tempSpectrum, paddedSize, activeBins, error);
+    dispatch1d256(encoder, pipelines->multiplySharedDriverStack, paddedCount);
+    const bool ok = encodeInverseFftStack(commandBuffer, encoder, tempSpectrum, dims.paddedWidth, dims.paddedHeight, activeBins, error);
     for (int i = 0; i < activeBins; ++i) {
         [encoder setBuffer:tempSpectrum offset:spectrumSliceBytes * static_cast<NSUInteger>(i) atIndex:0];
         [encoder setBuffer:(*outPlanes)[static_cast<std::size_t>(i)] offset:0 atIndex:1];
@@ -3673,7 +5593,7 @@ bool convolveScalarSpectrumToPlanesStackMetal(id<MTLDevice> device,
         dispatch2d(encoder, pipelines->extractRealPlane, width, height);
     }
     [encoder endEncoding];
-    if (!ok || !commitAndWait(commandBuffer, error)) {
+    if (!finalizeEncodedCommandBuffer(commandBuffer, ok, error)) {
         return false;
     }
     for (int i = activeBins; i < kLensDiffMaxSpectralBins; ++i) {
@@ -3724,9 +5644,10 @@ bool buildOpticalPrepAndRawPsfMetal(const LensDiffParams& params,
                                     PipelineBundle* pipelines,
                                     std::vector<float>* outPupil,
                                     std::vector<float>* outPhase,
-                                    std::vector<float>* outRawPsf,
+                                    id<MTLBuffer>* outRawPsfBuffer,
                                     std::string* error) {
-    if (device == nil || queue == nil || pipelines == nullptr || outPupil == nullptr || outPhase == nullptr || outRawPsf == nullptr) {
+    if (device == nil || queue == nil || pipelines == nullptr || outPupil == nullptr ||
+        outPhase == nullptr || outRawPsfBuffer == nullptr) {
         if (error) *error = "metal-optical-prep-null-target";
         return false;
     }
@@ -3928,11 +5849,15 @@ bool buildOpticalPrepAndRawPsfMetal(const LensDiffParams& params,
     outPupil->assign(pupilValues, pupilValues + pupilCount);
     outPhase->assign(phaseValues, phaseValues + pupilCount);
 
-    if (gpuRawPsfBuilt) {
-        const float* rawValues = static_cast<const float*>(rawPsfBuffer.contents);
-        outRawPsf->assign(rawValues, rawValues + rawCount);
-        normalizeScalarImageHost(outRawPsf);
+    if (!gpuRawPsfBuilt) {
+        if (error) *error = "metal-raw-psf-build-failed";
+        return false;
     }
+    // Keep the raw PSF in its shared GPU buffer: finalize consumes it directly
+    // through resampleRawPsf instead of copying to the host and back. Raw-PSF
+    // normalization is mathematically cancelled by the base-kernel normalize
+    // in finalize.
+    *outRawPsfBuffer = rawPsfBuffer;
     return true;
 }
 
@@ -3944,15 +5869,15 @@ bool finalizePsfBankMetal(id<MTLDevice> device,
                           const std::vector<float>& pupil,
                           const std::vector<float>& phaseWaves,
                           int pupilSize,
-                          const std::vector<float>& rawPsf,
+                          id<MTLBuffer> rawPsfBuffer,
                           int rawPsfSize,
                           const std::vector<float>& wavelengths,
                           float scaleBase,
                           LensDiffPsfBankCache* cache,
                           MetalPsfBuildContext* buildContext,
                           std::string* error) {
-    if (cache == nullptr || pipelines == nullptr) {
-        if (error) *error = "metal-null-psf-cache";
+    if (cache == nullptr || pipelines == nullptr || device == nil || queue == nil || rawPsfBuffer == nil) {
+        if (error) *error = "metal-null-psf-cache-or-inputs";
         return false;
     }
     MetalPsfBuildContext localBuildContext {};
@@ -3966,222 +5891,277 @@ bool finalizePsfBankMetal(id<MTLDevice> device,
     cache->pupilDisplaySize = pupilSize;
     cache->phaseDisplay = phaseWaves;
     cache->phaseDisplaySize = pupilSize;
+    const bool keepCoreStructure =
+        params.lookMode == LensDiffLookMode::Split ||
+        params.debugView == LensDiffDebugView::Core ||
+        params.debugView == LensDiffDebugView::Structure;
+    cache->trimmedCoreStructure = !keepCoreStructure;
     cache->bins.clear();
     cache->bins.reserve(wavelengths.size());
-
-    const NSUInteger rawCount = static_cast<NSUInteger>(rawPsf.size());
-    id<MTLBuffer> rawPsfBuffer = makeSharedBufferWithBytes(device, rawPsf.data(), rawCount * sizeof(float), error);
-    if (rawPsfBuffer == nil) {
-        return false;
+    if (wavelengths.empty()) {
+        return true;
     }
+
     const int supportRadius = std::max(4, ResolveLensDiffMaxKernelRadiusPx(params));
     const int kernelSize = supportRadius * 2 + 1;
     const NSUInteger kernelCount = static_cast<NSUInteger>(kernelSize) * static_cast<NSUInteger>(kernelSize);
     const KernelShapeParamsGpu shapeParams {kernelSize, kernelSize / 2};
-    id<MTLBuffer> shapeParamsBuffer = makeParamBuffer(device, shapeParams, error);
     const ConvolutionParamsGpu resampleParams {0, rawPsfSize, kernelSize, supportRadius};
+    const float gain = 1.0f + std::max(0.0f, static_cast<float>(params.anisotropyEmphasis)) * 4.0f;
+    const int binCount = static_cast<int>(wavelengths.size());
+    const NSUInteger ringCount = static_cast<NSUInteger>(shapeParams.radiusMax + 1);
+    id<MTLBuffer> shapeParamsBuffer = makeParamBuffer(device, shapeParams, error);
     id<MTLBuffer> resampleParamsBuffer = makeParamBuffer(device, resampleParams, error);
-    if (shapeParamsBuffer == nil || resampleParamsBuffer == nil) {
+    id<MTLBuffer> gainBuffer = makeSharedBufferWithBytes(device, &gain, sizeof(float), error);
+    if (shapeParamsBuffer == nil || resampleParamsBuffer == nil || gainBuffer == nil) {
         return false;
     }
 
-    auto acquireKernelBuffer = [&](PsfBufferSlot slot) {
-        return psfContext->acquire(slot, kernelCount * sizeof(float), error);
-    };
-    auto acquireRingFloatBuffer = [&](PsfBufferSlot slot) {
-        return psfContext->acquire(slot, static_cast<NSUInteger>(shapeParams.radiusMax + 1) * sizeof(float), error);
-    };
-    auto acquireRingCountBuffer = [&]() {
-        return psfContext->acquire(PsfBufferSlot::RingCounts,
-                                   static_cast<NSUInteger>(shapeParams.radiusMax + 1) * sizeof(uint32_t),
-                                   error);
-    };
+    std::vector<id<MTLBuffer>> baseKernels(static_cast<std::size_t>(binCount), nil);
+    std::vector<id<MTLBuffer>> meanKernels(static_cast<std::size_t>(binCount), nil);
+    std::vector<id<MTLBuffer>> shapedKernels(static_cast<std::size_t>(binCount), nil);
+    std::vector<id<MTLBuffer>> structureKernels(static_cast<std::size_t>(binCount), nil);
+    std::vector<id<MTLBuffer>> ringSums(static_cast<std::size_t>(binCount), nil);
+    std::vector<id<MTLBuffer>> ringCounts(static_cast<std::size_t>(binCount), nil);
+    std::vector<id<MTLBuffer>> ringEnergy(static_cast<std::size_t>(binCount), nil);
+    std::vector<id<MTLBuffer>> ringPeak(static_cast<std::size_t>(binCount), nil);
+    std::vector<id<MTLBuffer>> invScaleBuffers(static_cast<std::size_t>(binCount), nil);
 
-    for (float wavelength : wavelengths) {
-        const auto wavelengthStart = std::chrono::steady_clock::now();
-        const float scaleFactor = scaleBase * (wavelength / 550.0f);
+    // Stage 1: all wavelengths in one command buffer (resample -> normalize ->
+    // azimuthal mean -> reshape -> structure -> ring histograms). Previously
+    // each wavelength committed and waited separately.
+    const auto stage1Start = std::chrono::steady_clock::now();
+    id<MTLCommandBuffer> commandBuffer = [queue commandBuffer];
+    if (commandBuffer == nil) {
+        if (error) *error = "metal-psf-command-buffer-create-failed";
+        return false;
+    }
+    id<MTLComputeCommandEncoder> encoder = [commandBuffer computeCommandEncoder];
+    if (encoder == nil) {
+        if (error) *error = "metal-psf-compute-encoder-create-failed";
+        return false;
+    }
+    bool stage1Ok = true;
+    for (int i = 0; i < binCount && stage1Ok; ++i) {
+        const std::size_t index = static_cast<std::size_t>(i);
+        const float scaleFactor = scaleBase * (wavelengths[index] / 550.0f) *
+                                  ResolveLensDiffKernelRadiusScale(params);
         const float invScale = 1.0f / std::max(scaleFactor, 0.05f);
-        id<MTLBuffer> invScaleBuffer = makeSharedBufferWithBytes(device, &invScale, sizeof(float), error);
-        id<MTLBuffer> baseKernel = acquireKernelBuffer(PsfBufferSlot::BaseKernel);
-        id<MTLBuffer> ringSums = acquireRingFloatBuffer(PsfBufferSlot::RingSums);
-        id<MTLBuffer> ringCounts = acquireRingCountBuffer();
-        id<MTLBuffer> meanKernel = acquireKernelBuffer(PsfBufferSlot::MeanKernel);
-        id<MTLBuffer> gainBuffer = nil;
-        id<MTLBuffer> shapedKernel = acquireKernelBuffer(PsfBufferSlot::ShapedKernel);
-        id<MTLBuffer> structureKernel = acquireKernelBuffer(PsfBufferSlot::StructureKernel);
-        id<MTLBuffer> ringEnergy = acquireRingFloatBuffer(PsfBufferSlot::RingEnergy);
-        id<MTLBuffer> ringPeak = acquireRingFloatBuffer(PsfBufferSlot::RingPeak);
-        if (invScaleBuffer == nil || baseKernel == nil || ringSums == nil || ringCounts == nil || meanKernel == nil ||
-            shapedKernel == nil || structureKernel == nil || ringEnergy == nil || ringPeak == nil) {
-            return false;
+        invScaleBuffers[index] = makeSharedBufferWithBytes(device, &invScale, sizeof(float), error);
+        baseKernels[index] = makeSharedBuffer(device, kernelCount * sizeof(float), error);
+        meanKernels[index] = makeSharedBuffer(device, kernelCount * sizeof(float), error);
+        shapedKernels[index] = makeSharedBuffer(device, kernelCount * sizeof(float), error);
+        if (keepCoreStructure) {
+            structureKernels[index] = makeSharedBuffer(device, kernelCount * sizeof(float), error);
         }
-        const float gain = 1.0f + std::max(0.0, params.anisotropyEmphasis) * 4.0f;
-        gainBuffer = makeSharedBufferWithBytes(device, &gain, sizeof(float), error);
-        if (gainBuffer == nil) {
-            return false;
+        ringSums[index] = makeSharedBuffer(device, ringCount * sizeof(float), error);
+        ringCounts[index] = makeSharedBuffer(device, ringCount * sizeof(uint32_t), error);
+        ringEnergy[index] = makeSharedBuffer(device, ringCount * sizeof(float), error);
+        ringPeak[index] = makeSharedBuffer(device, ringCount * sizeof(float), error);
+        if (invScaleBuffers[index] == nil || baseKernels[index] == nil || meanKernels[index] == nil ||
+            shapedKernels[index] == nil || ringSums[index] == nil || ringCounts[index] == nil ||
+            ringEnergy[index] == nil || ringPeak[index] == nil ||
+            (keepCoreStructure && structureKernels[index] == nil)) {
+            stage1Ok = false;
+            break;
         }
+        std::memset(ringSums[index].contents, 0, ringCount * sizeof(float));
+        std::memset(ringCounts[index].contents, 0, ringCount * sizeof(uint32_t));
+        std::memset(ringEnergy[index].contents, 0, ringCount * sizeof(float));
+        std::memset(ringPeak[index].contents, 0, ringCount * sizeof(float));
 
-        std::memset(ringSums.contents, 0, static_cast<NSUInteger>(shapeParams.radiusMax + 1) * sizeof(float));
-        std::memset(ringCounts.contents, 0, static_cast<NSUInteger>(shapeParams.radiusMax + 1) * sizeof(uint32_t));
-        std::memset(ringEnergy.contents, 0, static_cast<NSUInteger>(shapeParams.radiusMax + 1) * sizeof(float));
-        std::memset(ringPeak.contents, 0, static_cast<NSUInteger>(shapeParams.radiusMax + 1) * sizeof(float));
-
-        const auto finalizeStart = std::chrono::steady_clock::now();
-        {
-            id<MTLCommandBuffer> commandBuffer = [queue commandBuffer];
-            id<MTLComputeCommandEncoder> encoder = [commandBuffer computeCommandEncoder];
-            [encoder setBuffer:rawPsfBuffer offset:0 atIndex:0];
-            [encoder setBuffer:baseKernel offset:0 atIndex:1];
-            [encoder setBuffer:invScaleBuffer offset:0 atIndex:2];
-            [encoder setBuffer:resampleParamsBuffer offset:0 atIndex:3];
-            dispatch2d(encoder, pipelines->resampleRawPsf, kernelSize, kernelSize);
-            if (!encodeNormalizeScalarBufferMetal(encoder, device, pipelines, psfContext, baseKernel, kernelCount, error)) {
-                [encoder endEncoding];
-                return false;
-            }
-            [encoder setBuffer:baseKernel offset:0 atIndex:0];
-            [encoder setBuffer:ringSums offset:0 atIndex:1];
-            [encoder setBuffer:ringCounts offset:0 atIndex:2];
-            [encoder setBuffer:shapeParamsBuffer offset:0 atIndex:3];
-            dispatch1d256(encoder, pipelines->ringSumCount, static_cast<NSUInteger>(shapeParams.radiusMax + 1));
-            [encoder setBuffer:ringSums offset:0 atIndex:0];
-            [encoder setBuffer:ringCounts offset:0 atIndex:1];
-            [encoder setBuffer:meanKernel offset:0 atIndex:2];
-            [encoder setBuffer:shapeParamsBuffer offset:0 atIndex:3];
-            dispatch2d(encoder, pipelines->expandMean, kernelSize, kernelSize);
-            if (!encodeNormalizeScalarBufferMetal(encoder, device, pipelines, psfContext, meanKernel, kernelCount, error)) {
-                [encoder endEncoding];
-                return false;
-            }
-            [encoder setBuffer:baseKernel offset:0 atIndex:0];
-            [encoder setBuffer:meanKernel offset:0 atIndex:1];
-            [encoder setBuffer:shapedKernel offset:0 atIndex:2];
-            [encoder setBuffer:gainBuffer offset:0 atIndex:3];
-            [encoder setBuffer:shapeParamsBuffer offset:0 atIndex:4];
-            dispatch2d(encoder, pipelines->reshapeKernel, kernelSize, kernelSize);
-            if (!encodeNormalizeScalarBufferMetal(encoder, device, pipelines, psfContext, shapedKernel, kernelCount, error)) {
-                [encoder endEncoding];
-                return false;
-            }
-            [encoder setBuffer:shapedKernel offset:0 atIndex:0];
-            [encoder setBuffer:meanKernel offset:0 atIndex:1];
-            [encoder setBuffer:structureKernel offset:0 atIndex:2];
+        [encoder setBuffer:rawPsfBuffer offset:0 atIndex:0];
+        [encoder setBuffer:baseKernels[index] offset:0 atIndex:1];
+        [encoder setBuffer:invScaleBuffers[index] offset:0 atIndex:2];
+        [encoder setBuffer:resampleParamsBuffer offset:0 atIndex:3];
+        dispatch2d(encoder, pipelines->resampleRawPsf, kernelSize, kernelSize);
+        if (!encodeNormalizeScalarBufferMetal(encoder, device, pipelines, psfContext,
+                                              baseKernels[index], kernelCount, error)) {
+            stage1Ok = false;
+            break;
+        }
+        [encoder setBuffer:baseKernels[index] offset:0 atIndex:0];
+        [encoder setBuffer:ringSums[index] offset:0 atIndex:1];
+        [encoder setBuffer:ringCounts[index] offset:0 atIndex:2];
+        [encoder setBuffer:shapeParamsBuffer offset:0 atIndex:3];
+        dispatch1d256(encoder, pipelines->ringSumCount, ringCount);
+        [encoder setBuffer:ringSums[index] offset:0 atIndex:0];
+        [encoder setBuffer:ringCounts[index] offset:0 atIndex:1];
+        [encoder setBuffer:meanKernels[index] offset:0 atIndex:2];
+        [encoder setBuffer:shapeParamsBuffer offset:0 atIndex:3];
+        dispatch2d(encoder, pipelines->expandMean, kernelSize, kernelSize);
+        if (!encodeNormalizeScalarBufferMetal(encoder, device, pipelines, psfContext,
+                                              meanKernels[index], kernelCount, error)) {
+            stage1Ok = false;
+            break;
+        }
+        [encoder setBuffer:baseKernels[index] offset:0 atIndex:0];
+        [encoder setBuffer:meanKernels[index] offset:0 atIndex:1];
+        [encoder setBuffer:shapedKernels[index] offset:0 atIndex:2];
+        [encoder setBuffer:gainBuffer offset:0 atIndex:3];
+        [encoder setBuffer:shapeParamsBuffer offset:0 atIndex:4];
+        dispatch2d(encoder, pipelines->reshapeKernel, kernelSize, kernelSize);
+        if (!encodeNormalizeScalarBufferMetal(encoder, device, pipelines, psfContext,
+                                              shapedKernels[index], kernelCount, error)) {
+            stage1Ok = false;
+            break;
+        }
+        if (keepCoreStructure) {
+            [encoder setBuffer:shapedKernels[index] offset:0 atIndex:0];
+            [encoder setBuffer:meanKernels[index] offset:0 atIndex:1];
+            [encoder setBuffer:structureKernels[index] offset:0 atIndex:2];
             [encoder setBuffer:shapeParamsBuffer offset:0 atIndex:3];
             dispatch2d(encoder, pipelines->positiveResidual, kernelSize, kernelSize);
-            if (!encodeNormalizeScalarBufferMetal(encoder, device, pipelines, psfContext, structureKernel, kernelCount, error)) {
-                [encoder endEncoding];
-                return false;
+            if (!encodeNormalizeScalarBufferMetal(encoder, device, pipelines, psfContext,
+                                                  structureKernels[index], kernelCount, error)) {
+                stage1Ok = false;
+                break;
             }
-            [encoder setBuffer:shapedKernel offset:0 atIndex:0];
-            [encoder setBuffer:ringEnergy offset:0 atIndex:1];
-            [encoder setBuffer:ringPeak offset:0 atIndex:2];
-            [encoder setBuffer:shapeParamsBuffer offset:0 atIndex:3];
-            dispatch1d256(encoder, pipelines->ringEnergyPeak, static_cast<NSUInteger>(shapeParams.radiusMax + 1));
-            [encoder endEncoding];
+        }
+        [encoder setBuffer:shapedKernels[index] offset:0 atIndex:0];
+        [encoder setBuffer:ringEnergy[index] offset:0 atIndex:1];
+        [encoder setBuffer:ringPeak[index] offset:0 atIndex:2];
+        [encoder setBuffer:shapeParamsBuffer offset:0 atIndex:3];
+        dispatch1d256(encoder, pipelines->ringEnergyPeak, ringCount);
+    }
+    [encoder endEncoding];
+    if (!stage1Ok || !commitAndWait(commandBuffer, error)) {
+        return false;
+    }
+    if (LensDiffTimingEnabled()) {
+        LogLensDiffTimingStage(
+            "metal-psf-stage1",
+            std::chrono::duration_cast<std::chrono::duration<double, std::milli>>(
+                std::chrono::steady_clock::now() - stage1Start)
+                .count(),
+            "bins=" + std::to_string(binCount));
+    }
 
-            if (!commitAndWait(commandBuffer, error)) return false;
-        }
-        if (LensDiffTimingEnabled()) {
-            LogLensDiffTimingStage(
-                "metal-psf-wavelength-finalize",
-                std::chrono::duration_cast<std::chrono::duration<double, std::milli>>(
-                    std::chrono::steady_clock::now() - finalizeStart)
-                    .count(),
-                "nm=" + std::to_string(static_cast<int>(std::lround(wavelength))));
-        }
-        const auto readbackStart = std::chrono::steady_clock::now();
-        const float* ringEnergyValues = static_cast<const float*>(ringEnergy.contents);
-        const float* ringPeakValues = static_cast<const float*>(ringPeak.contents);
+    const int maxSupportRadiusParam = std::max(4, ResolveLensDiffMaxKernelRadiusPx(params));
+    const int maxRadiusForSupport = std::min(shapeParams.radiusMax, maxSupportRadiusParam);
+    std::vector<int> effectiveRadii(static_cast<std::size_t>(binCount), 4);
+    std::vector<int> croppedSizes(static_cast<std::size_t>(binCount), 0);
+    std::vector<NSUInteger> croppedCounts(static_cast<std::size_t>(binCount), 0);
+    for (int i = 0; i < binCount; ++i) {
+        const std::size_t index = static_cast<std::size_t>(i);
+        const float* ringEnergyValues = static_cast<const float*>(ringEnergy[index].contents);
+        const float* ringPeakValues = static_cast<const float*>(ringPeak[index].contents);
         float totalEnergy = 0.0f;
         float globalPeak = 0.0f;
         for (int r = 0; r <= shapeParams.radiusMax; ++r) {
             totalEnergy += ringEnergyValues[static_cast<std::size_t>(r)];
             globalPeak = std::max(globalPeak, ringPeakValues[static_cast<std::size_t>(r)]);
         }
+        const int estimated = estimateAdaptiveSupportRadiusMetal(
+            ringEnergyValues, ringPeakValues, maxRadiusForSupport, totalEnergy, globalPeak);
         const int effectiveRadius =
-            paddedAdaptiveSupportRadiusHost(
-                estimateAdaptiveSupportRadiusMetal(ringEnergyValues, ringPeakValues, std::min(shapeParams.radiusMax, std::max(4, ResolveLensDiffMaxKernelRadiusPx(params))),
-                                                   totalEnergy, globalPeak),
-                std::max(4, ResolveLensDiffMaxKernelRadiusPx(params)));
-        if (LensDiffTimingEnabled()) {
-            LogLensDiffTimingStage(
-                "metal-psf-support-radius-readback",
-                std::chrono::duration_cast<std::chrono::duration<double, std::milli>>(
-                    std::chrono::steady_clock::now() - readbackStart)
-                    .count(),
-                "nm=" + std::to_string(static_cast<int>(std::lround(wavelength))) +
-                    ",radius=" + std::to_string(effectiveRadius));
-        }
-        const int croppedSize = effectiveRadius * 2 + 1;
-        const NSUInteger croppedCount = static_cast<NSUInteger>(croppedSize) * static_cast<NSUInteger>(croppedSize);
-        const ConvolutionParamsGpu cropParams {kernelSize, 0, croppedSize, effectiveRadius};
-        id<MTLBuffer> cropParamsBuffer = makeParamBuffer(device, cropParams, error);
-        id<MTLBuffer> coreCropped = psfContext->acquire(PsfBufferSlot::CropCore, croppedCount * sizeof(float), error);
-        id<MTLBuffer> fullCropped = psfContext->acquire(PsfBufferSlot::CropFull, croppedCount * sizeof(float), error);
-        id<MTLBuffer> structureCropped = psfContext->acquire(PsfBufferSlot::CropStructure, croppedCount * sizeof(float), error);
-        if (cropParamsBuffer == nil || coreCropped == nil || fullCropped == nil || structureCropped == nil) {
-            return false;
-        }
-        const auto cropStart = std::chrono::steady_clock::now();
-        {
-            id<MTLCommandBuffer> commandBuffer = [queue commandBuffer];
-            id<MTLComputeCommandEncoder> encoder = [commandBuffer computeCommandEncoder];
-            auto encodeCrop = [&](id<MTLBuffer> src, id<MTLBuffer> dst) {
-                [encoder setBuffer:src offset:0 atIndex:0];
-                [encoder setBuffer:dst offset:0 atIndex:1];
-                [encoder setBuffer:cropParamsBuffer offset:0 atIndex:2];
-                dispatch2d(encoder, pipelines->cropKernel, croppedSize, croppedSize);
-            };
-            encodeCrop(meanKernel, coreCropped);
-            encodeCrop(shapedKernel, fullCropped);
-            encodeCrop(structureKernel, structureCropped);
-            if (!encodeNormalizeScalarBufferMetal(encoder, device, pipelines, psfContext, coreCropped, croppedCount, error) ||
-                !encodeNormalizeScalarBufferMetal(encoder, device, pipelines, psfContext, fullCropped, croppedCount, error) ||
-                !encodeNormalizeScalarBufferMetal(encoder, device, pipelines, psfContext, structureCropped, croppedCount, error)) {
-                [encoder endEncoding];
-                return false;
-            }
-            [encoder endEncoding];
-            if (!commitAndWait(commandBuffer, error)) {
-                return false;
-            }
-        }
-        if (LensDiffTimingEnabled()) {
-            LogLensDiffTimingStage(
-                "metal-psf-crop-normalize",
-                std::chrono::duration_cast<std::chrono::duration<double, std::milli>>(
-                    std::chrono::steady_clock::now() - cropStart)
-                    .count(),
-                "nm=" + std::to_string(static_cast<int>(std::lround(wavelength))) +
-                    ",cropped=" + std::to_string(croppedSize));
-        }
-
-        LensDiffPsfBin bin {};
-        bin.wavelengthNm = wavelength;
-        bin.core.size = croppedSize;
-        bin.core.values.assign(static_cast<float*>(coreCropped.contents), static_cast<float*>(coreCropped.contents) + croppedCount);
-        bin.full.size = croppedSize;
-        bin.full.values.assign(static_cast<float*>(fullCropped.contents), static_cast<float*>(fullCropped.contents) + croppedCount);
-        bin.structure.size = croppedSize;
-        bin.structure.values.assign(static_cast<float*>(structureCropped.contents), static_cast<float*>(structureCropped.contents) + croppedCount);
-        applySupportBoundaryTaperHost(bin.core, effectiveRadius);
-        normalizeKernelHost(bin.core);
-        applySupportBoundaryTaperHost(bin.full, effectiveRadius);
-        normalizeKernelHost(bin.full);
-        applySupportBoundaryTaperHost(bin.structure, effectiveRadius);
-        normalizeKernelHost(bin.structure);
-        cache->supportRadiusPx = std::max(cache->supportRadiusPx, effectiveRadius);
-        cache->bins.push_back(std::move(bin));
-        if (LensDiffTimingEnabled()) {
-            LogLensDiffTimingStage(
-                "metal-psf-wavelength-total",
-                std::chrono::duration_cast<std::chrono::duration<double, std::milli>>(
-                    std::chrono::steady_clock::now() - wavelengthStart)
-                    .count(),
-                "nm=" + std::to_string(static_cast<int>(std::lround(wavelength))));
-        }
+            paddedAdaptiveSupportRadiusHost(estimated, maxSupportRadiusParam);
+        effectiveRadii[index] = effectiveRadius;
+        croppedSizes[index] = effectiveRadius * 2 + 1;
+        croppedCounts[index] =
+            static_cast<NSUInteger>(croppedSizes[index]) * static_cast<NSUInteger>(croppedSizes[index]);
     }
 
+    // Stage 2: crop + normalize every wavelength in one command buffer.
+    const auto stage2Start = std::chrono::steady_clock::now();
+    std::vector<id<MTLBuffer>> croppedCore(static_cast<std::size_t>(binCount), nil);
+    std::vector<id<MTLBuffer>> croppedFull(static_cast<std::size_t>(binCount), nil);
+    std::vector<id<MTLBuffer>> croppedStructure(static_cast<std::size_t>(binCount), nil);
+    std::vector<id<MTLBuffer>> cropParamsBuffers(static_cast<std::size_t>(binCount), nil);
+    commandBuffer = [queue commandBuffer];
+    if (commandBuffer == nil) {
+        if (error) *error = "metal-psf-crop-command-buffer-create-failed";
+        return false;
+    }
+    encoder = [commandBuffer computeCommandEncoder];
+    if (encoder == nil) {
+        if (error) *error = "metal-psf-crop-encoder-create-failed";
+        return false;
+    }
+    bool stage2Ok = true;
+    for (int i = 0; i < binCount && stage2Ok; ++i) {
+        const std::size_t index = static_cast<std::size_t>(i);
+        const int croppedSize = croppedSizes[index];
+        const NSUInteger croppedCount = croppedCounts[index];
+        const ConvolutionParamsGpu cropParams {kernelSize, 0, croppedSize, effectiveRadii[index]};
+        cropParamsBuffers[index] = makeParamBuffer(device, cropParams, error);
+        croppedFull[index] = makeSharedBuffer(device, croppedCount * sizeof(float), error);
+        if (keepCoreStructure) {
+            croppedCore[index] = makeSharedBuffer(device, croppedCount * sizeof(float), error);
+            croppedStructure[index] = makeSharedBuffer(device, croppedCount * sizeof(float), error);
+        }
+        if (cropParamsBuffers[index] == nil || croppedFull[index] == nil ||
+            (keepCoreStructure && (croppedCore[index] == nil || croppedStructure[index] == nil))) {
+            stage2Ok = false;
+            break;
+        }
+        auto encodeCrop = [&](id<MTLBuffer> src, id<MTLBuffer> dst) {
+            [encoder setBuffer:src offset:0 atIndex:0];
+            [encoder setBuffer:dst offset:0 atIndex:1];
+            [encoder setBuffer:cropParamsBuffers[index] offset:0 atIndex:2];
+            dispatch2d(encoder, pipelines->cropKernel, croppedSize, croppedSize);
+        };
+        if (keepCoreStructure) {
+            encodeCrop(meanKernels[index], croppedCore[index]);
+            encodeCrop(shapedKernels[index], croppedFull[index]);
+            encodeCrop(structureKernels[index], croppedStructure[index]);
+            if (!encodeNormalizeScalarBufferMetal(encoder, device, pipelines, psfContext,
+                                                  croppedCore[index], croppedCount, error) ||
+                !encodeNormalizeScalarBufferMetal(encoder, device, pipelines, psfContext,
+                                                  croppedFull[index], croppedCount, error) ||
+                !encodeNormalizeScalarBufferMetal(encoder, device, pipelines, psfContext,
+                                                  croppedStructure[index], croppedCount, error)) {
+                stage2Ok = false;
+                break;
+            }
+        } else {
+            encodeCrop(shapedKernels[index], croppedFull[index]);
+            if (!encodeNormalizeScalarBufferMetal(encoder, device, pipelines, psfContext,
+                                                  croppedFull[index], croppedCount, error)) {
+                stage2Ok = false;
+                break;
+            }
+        }
+    }
+    [encoder endEncoding];
+    if (!stage2Ok || !commitAndWait(commandBuffer, error)) {
+        return false;
+    }
+    if (LensDiffTimingEnabled()) {
+        LogLensDiffTimingStage(
+            "metal-psf-stage2",
+            std::chrono::duration_cast<std::chrono::duration<double, std::milli>>(
+                std::chrono::steady_clock::now() - stage2Start)
+                .count(),
+            "bins=" + std::to_string(binCount));
+    }
+
+    for (int i = 0; i < binCount; ++i) {
+        const std::size_t index = static_cast<std::size_t>(i);
+        const int croppedSize = croppedSizes[index];
+        const NSUInteger croppedCount = croppedCounts[index];
+        LensDiffPsfBin bin {};
+        bin.wavelengthNm = wavelengths[index];
+        bin.full.size = croppedSize;
+        bin.full.values.assign(static_cast<float*>(croppedFull[index].contents),
+                               static_cast<float*>(croppedFull[index].contents) + croppedCount);
+        applySupportBoundaryTaperHost(bin.full, effectiveRadii[index]);
+        normalizeKernelHost(bin.full);
+        if (keepCoreStructure) {
+            bin.core.size = croppedSize;
+            bin.core.values.assign(static_cast<float*>(croppedCore[index].contents),
+                                   static_cast<float*>(croppedCore[index].contents) + croppedCount);
+            bin.structure.size = croppedSize;
+            bin.structure.values.assign(static_cast<float*>(croppedStructure[index].contents),
+                                        static_cast<float*>(croppedStructure[index].contents) + croppedCount);
+            applySupportBoundaryTaperHost(bin.core, effectiveRadii[index]);
+            normalizeKernelHost(bin.core);
+            applySupportBoundaryTaperHost(bin.structure, effectiveRadii[index]);
+            normalizeKernelHost(bin.structure);
+        }
+        cache->supportRadiusPx = std::max(cache->supportRadiusPx, effectiveRadii[index]);
+        cache->bins.push_back(std::move(bin));
+    }
     return true;
 }
 
@@ -4193,7 +6173,13 @@ bool buildPsfBankGlobalOnlyMetal(const LensDiffParams& params,
                                  MetalPsfBuildContext* buildContext,
                                  std::string* error) {
     const LensDiffPsfBankKey key = MakeLensDiffPsfBankKey(params);
-    if (cache.valid && cache.key == key) {
+    const bool keepCoreStructure =
+        params.lookMode == LensDiffLookMode::Split ||
+        params.debugView == LensDiffDebugView::Core ||
+        params.debugView == LensDiffDebugView::Structure;
+    if (cache.valid && cache.key == key &&
+        !cache.hostBinsDeferred &&
+        !(keepCoreStructure && cache.trimmedCoreStructure)) {
         return true;
     }
     LensDiffScopedTimer timer("metal-psf-bank-global");
@@ -4203,20 +6189,21 @@ bool buildPsfBankGlobalOnlyMetal(const LensDiffParams& params,
     }
 
     const int pupilSize = GetLensDiffEffectivePupilResolution(params.pupilResolution);
-    const int maxKernelRadiusPx = std::max(4, ResolveLensDiffMaxKernelRadiusPx(params));
-    const int rawPsfSize = ChooseLensDiffRawPsfSize(pupilSize, maxKernelRadiusPx);
+    const int rawPsfSize = ChooseLensDiffRawPsfSize(
+        pupilSize, std::max(4, ResolveLensDiffReferenceKernelRadiusPx(params)));
     std::vector<float> pupil;
     std::vector<float> phaseWaves;
-    std::vector<float> rawPsf;
-    if (!buildOpticalPrepAndRawPsfMetal(params, pupilSize, rawPsfSize, device, queue, pipelines, &pupil, &phaseWaves, &rawPsf, error)) {
+    id<MTLBuffer> rawPsfBuffer = nil;
+    if (!buildOpticalPrepAndRawPsfMetal(params, pupilSize, rawPsfSize, device, queue, pipelines,
+                                       &pupil, &phaseWaves, &rawPsfBuffer, error)) {
         return false;
     }
-    const std::shared_ptr<const std::vector<float>> referenceRawPsf = GetLensDiffReferenceRawPsfCached(pupilSize, rawPsfSize);
-    const float referenceFirstZeroRadius = std::max(1.0f, EstimateLensDiffFirstMinimumRadius(*referenceRawPsf, rawPsfSize));
+    const float referenceFirstZeroRadius = GetLensDiffReferenceFirstZeroRadiusCached(pupilSize, rawPsfSize);
     const float scaleBase = static_cast<float>(std::max(1.0, ResolveLensDiffDiffractionScalePx(params))) / referenceFirstZeroRadius;
     const std::vector<float> wavelengths = GetLensDiffSpectralWavelengths(params.spectralMode);
 
-    if (!finalizePsfBankMetal(device, queue, pipelines, params, key, pupil, phaseWaves, pupilSize, rawPsf, rawPsfSize, wavelengths, scaleBase, &cache, buildContext, error)) {
+    if (!finalizePsfBankMetal(device, queue, pipelines, params, key, pupil, phaseWaves, pupilSize,
+                              rawPsfBuffer, rawPsfSize, wavelengths, scaleBase, &cache, buildContext, error)) {
         return false;
     }
     if (!cache.valid || !(cache.key == key)) {
@@ -4235,11 +6222,18 @@ bool ensurePsfBankMetal(const LensDiffParams& params,
     const LensDiffPsfBankKey key = MakeLensDiffPsfBankKey(params);
     const bool needFieldZones = HasLensDiffFieldPhase(params);
     const LensDiffFieldKey fieldKey = MakeLensDiffFieldKey(params);
+    const bool keepCoreStructure =
+        params.lookMode == LensDiffLookMode::Split ||
+        params.debugView == LensDiffDebugView::Core ||
+        params.debugView == LensDiffDebugView::Structure;
+    const bool trimmedReady = !(keepCoreStructure && cache.trimmedCoreStructure);
     const bool canReuseFieldZones = needFieldZones &&
                                     cache.fieldGridSize == 3 &&
                                     cache.fieldZones.size() == 9U &&
                                     cache.fieldKey == fieldKey;
     if (cache.valid && cache.key == key &&
+        trimmedReady &&
+        !cache.hostBinsDeferred &&
         ((!needFieldZones && cache.fieldZones.empty()) || canReuseFieldZones)) {
         return true;
     }
@@ -4253,6 +6247,7 @@ bool ensurePsfBankMetal(const LensDiffParams& params,
         cache.fieldGridSize = 0;
         cache.fieldKey = {};
         cache.fieldZones.clear();
+        cache.trimmedCoreStructure = !keepCoreStructure;
         return true;
     }
 
@@ -4287,6 +6282,7 @@ bool ensurePsfBankMetal(const LensDiffParams& params,
             cache.fieldZones.push_back(std::move(zone));
         }
     }
+    cache.trimmedCoreStructure = !keepCoreStructure;
     return true;
 }
 
@@ -4425,6 +6421,8 @@ bool RunLensDiffMetal(const LensDiffRenderRequest& request,
     const bool splitMode = params.lookMode == LensDiffLookMode::Split;
     const bool needCore = splitMode || params.debugView == LensDiffDebugView::Core;
     const bool needStructure = splitMode || params.debugView == LensDiffDebugView::Structure;
+    const bool needCoreOutput = params.debugView == LensDiffDebugView::Core;
+    const bool needStructureOutput = params.debugView == LensDiffDebugView::Structure;
     const bool fieldRequested = HasLensDiffFieldPhase(params);
     {
         std::ostringstream preflightNote;
@@ -4630,22 +6628,31 @@ bool RunLensDiffMetal(const LensDiffRenderRequest& request,
         id<MTLCommandBuffer> commandBuffer = [queue commandBuffer];
         ++renderCounters.commandBufferCount;
         id<MTLComputeCommandEncoder> encoder = [commandBuffer computeCommandEncoder];
-        const bool ok = encode2dDispatch(encoder,
-                                         pipelines->decodeSource,
-                                         @[srcBuffer, linearSrcNative, decodeParamsBuffer],
-                                         nativeWidth,
-                                         nativeHeight) &&
-                        (!resolutionAwareActive ||
-                         encode2dDispatch(encoder,
-                                          pipelines->resampleRgba,
-                                          @[linearSrcNative, linearSrc, linearResampleParamsBuffer],
-                                          width,
-                                          height)) &&
-                        encode2dDispatch(encoder,
-                                         pipelines->prepareFromLinear,
-                                         @[linearSrc, redistributed, driver, mask, prepareParamsBuffer],
-                                         width,
-                                         height);
+        bool ok = false;
+        if (!resolutionAwareActive) {
+            ok = encode2dDispatch(encoder,
+                                  pipelines->decodeAndPrepare,
+                                  @[srcBuffer, linearSrcNative, redistributed, driver, mask,
+                                    decodeParamsBuffer, prepareParamsBuffer],
+                                  width,
+                                  height);
+        } else {
+            ok = encode2dDispatch(encoder,
+                                  pipelines->decodeSource,
+                                  @[srcBuffer, linearSrcNative, decodeParamsBuffer],
+                                  nativeWidth,
+                                  nativeHeight) &&
+                 encode2dDispatch(encoder,
+                                  pipelines->resampleRgba,
+                                  @[linearSrcNative, linearSrc, linearResampleParamsBuffer],
+                                  width,
+                                  height) &&
+                 encode2dDispatch(encoder,
+                                  pipelines->prepareFromLinear,
+                                  @[linearSrc, redistributed, driver, mask, prepareParamsBuffer],
+                                  width,
+                                  height);
+        }
         [encoder endEncoding];
         if (!ok || !commitAndWaitCounted(&renderCounters, commandBuffer, error)) {
             return false;
@@ -4716,7 +6723,7 @@ bool RunLensDiffMetal(const LensDiffRenderRequest& request,
         : 0.0f;
 
     struct RgbSourceSpectraMetal {
-        int paddedSize = 0;
+        PaddedFftDims dims {};
         id<MTLBuffer> stack = nil;
     };
 
@@ -4724,24 +6731,25 @@ bool RunLensDiffMetal(const LensDiffRenderRequest& request,
     std::unordered_map<std::string, id<MTLBuffer>> rgbSourceSpectrumCache;
     std::unordered_map<std::string, id<MTLBuffer>> scalarSourceSpectrumCache;
 
-    auto paddedFftSizeForKernel = [&](int kernelSize) {
-        return nextPowerOfTwo(std::max(width + kernelSize - 1, height + kernelSize - 1));
+    auto paddedFftDimsForKernel = [&](int kernelSize) {
+        return PaddedFftDims {nextFastFourierSize(width + kernelSize - 1),
+                              nextFastFourierSize(height + kernelSize - 1)};
     };
-    auto sourceSpectrumCacheKey = [&](id<MTLBuffer> source, int paddedSize) {
-        return std::to_string(reinterpret_cast<std::uintptr_t>(source)) + ":" + std::to_string(paddedSize);
+    auto sourceSpectrumCacheKey = [&](id<MTLBuffer> source, const PaddedFftDims& dims) {
+        return std::to_string(reinterpret_cast<std::uintptr_t>(source)) + ":" + dims.key();
     };
-    auto getKernelSpectrum = [&](const LensDiffKernel& kernel, int paddedSize, id<MTLBuffer>* outSpectrum) -> bool {
+    auto getKernelSpectrum = [&](const LensDiffKernel& kernel, const PaddedFftDims& dims, id<MTLBuffer>* outSpectrum) -> bool {
         if (outSpectrum == nullptr) {
             return false;
         }
-        const std::string key = metalKernelSpectrumCacheKey(kernel, paddedSize);
+        const std::string key = metalKernelSpectrumCacheKey(kernel, dims);
         auto it = kernelSpectrumCache.find(key);
         if (it != kernelSpectrumCache.end() && it->second && it->second->spectrum != nil) {
             ++timing.kernelCacheHits;
             *outSpectrum = it->second->spectrum;
             return true;
         }
-        const std::string persistentKey = persistentMetalKernelSpectrumCacheKey(device, kernel, paddedSize);
+        const std::string persistentKey = persistentMetalKernelSpectrumCacheKey(device, kernel, dims);
         {
             std::lock_guard<std::mutex> lock(gPersistentMetalKernelSpectrumMutex);
             auto persistent = gPersistentMetalKernelSpectra.find(persistentKey);
@@ -4756,20 +6764,21 @@ bool RunLensDiffMetal(const LensDiffRenderRequest& request,
         id<MTLBuffer> spectrum = nil;
         ++timing.kernelCacheMisses;
         if (!timeCall(timing.kernelFftMs, [&] {
-                return makeKernelSpectrumMetal(device, queue, pipelines, kernel, paddedSize, &spectrum, error);
+                return makeKernelSpectrumMetal(device, queue, pipelines, kernel, dims, &spectrum, error);
             })) {
             return false;
         }
         auto entry = std::make_shared<PersistentMetalKernelSpectrum>();
         entry->spectrum = spectrum;
-        entry->bytes = static_cast<std::size_t>(paddedSize) * static_cast<std::size_t>(paddedSize) * sizeof(float) * 2U;
+        entry->bytes = dims.paddedCount() * sizeof(float) * 2U;
         {
             std::lock_guard<std::mutex> lock(gPersistentMetalKernelSpectrumMutex);
             auto existing = gPersistentMetalKernelSpectra.find(persistentKey);
             if (existing != gPersistentMetalKernelSpectra.end() &&
                 existing->second && existing->second->spectrum != nil) {
                 entry = existing->second;
-            } else if (gPersistentMetalKernelSpectrumBytes + entry->bytes <= kPersistentMetalKernelSpectrumBudgetBytes) {
+            } else if (gPersistentMetalKernelSpectrumBytes + entry->bytes <=
+                       persistentMetalKernelSpectrumBudgetBytes(device)) {
                 gPersistentMetalKernelSpectrumBytes += entry->bytes;
                 gPersistentMetalKernelSpectra.emplace(persistentKey, entry);
             }
@@ -4779,62 +6788,222 @@ bool RunLensDiffMetal(const LensDiffRenderRequest& request,
         return true;
     };
     auto buildRgbSourceSpectra = [&](id<MTLBuffer> source,
-                                     int paddedSize,
+                                     const PaddedFftDims& dims,
                                      RgbSourceSpectraMetal* out) -> bool {
         if (out == nullptr) {
             return false;
         }
-        out->paddedSize = paddedSize;
-        const std::string key = sourceSpectrumCacheKey(source, paddedSize);
+        out->dims = dims;
+        const std::string key = sourceSpectrumCacheKey(source, dims);
         auto it = rgbSourceSpectrumCache.find(key);
         if (it != rgbSourceSpectrumCache.end()) {
             ++timing.rgbSourceCacheHits;
             out->stack = it->second;
             return true;
         }
+        // Persistent hit: same buffer pointer and full-frame content as the
+        // previous frame, so the forward FFT does not repeat.
+        const std::uint64_t fingerprintGpu = fingerprintBufferGpu(
+            device, queue, pipelines, source,
+            static_cast<NSUInteger>(width) * static_cast<NSUInteger>(height) * 4u, error);
+        const std::uint64_t fingerprint =
+            fingerprintGpu != 0 ? fingerprintGpu : fingerprintRgbaBuffer(source, width, height);
+        {
+            const std::string persistentKey = "rgb:" + dims.key();
+            id<MTLBuffer> persistentSpectrum = nil;
+            if (loadPersistentMetalSourceSpectrum(device, persistentKey, source, fingerprint, &persistentSpectrum)) {
+                ++timing.rgbSourceCacheHits;
+                out->stack = persistentSpectrum;
+                rgbSourceSpectrumCache.emplace(key, out->stack);
+                return true;
+            }
+        }
         id<MTLBuffer> spectrum = nil;
         ++timing.rgbSourceCacheMisses;
         if (!timeCall(timing.sourceFftMs, [&] {
-                return makeRgbSpectraStackMetal(device, queue, pipelines, source, width, height, paddedSize, &spectrum, error);
+                return makeRgbSpectraStackMetal(device, queue, pipelines, source, width, height, dims, &spectrum, error);
             })) {
             return false;
         }
         rgbSourceSpectrumCache.emplace(key, spectrum);
         out->stack = spectrum;
+        if (fingerprint != 0) {
+            storePersistentMetalSourceSpectrum(device, "rgb:" + dims.key(), source, spectrum, fingerprint);
+        }
         return true;
     };
     auto getScalarSourceSpectrum = [&](id<MTLBuffer> source,
-                                       int paddedSize,
+                                       const PaddedFftDims& dims,
                                        id<MTLBuffer>* outSpectrum) -> bool {
         if (outSpectrum == nullptr) {
             return false;
         }
-        const std::string key = sourceSpectrumCacheKey(source, paddedSize);
+        const std::string key = sourceSpectrumCacheKey(source, dims);
         auto it = scalarSourceSpectrumCache.find(key);
         if (it != scalarSourceSpectrumCache.end()) {
             ++timing.scalarSourceCacheHits;
             *outSpectrum = it->second;
             return true;
         }
+        const std::uint64_t fingerprintGpu = fingerprintBufferGpu(
+            device, queue, pipelines, source,
+            static_cast<NSUInteger>(width) * static_cast<NSUInteger>(height), error);
+        const std::uint64_t fingerprint =
+            fingerprintGpu != 0 ? fingerprintGpu : fingerprintScalarBuffer(source, width, height);
+        {
+            const std::string persistentKey = "scalar:" + dims.key();
+            id<MTLBuffer> persistentSpectrum = nil;
+            if (loadPersistentMetalSourceSpectrum(device, persistentKey, source, fingerprint, &persistentSpectrum)) {
+                ++timing.scalarSourceCacheHits;
+                *outSpectrum = persistentSpectrum;
+                scalarSourceSpectrumCache.emplace(key, *outSpectrum);
+                return true;
+            }
+        }
         id<MTLBuffer> spectrum = nil;
         ++timing.scalarSourceCacheMisses;
         if (!timeCall(timing.sourceFftMs, [&] {
-                return makeScalarSpectrumMetal(device, queue, pipelines, source, width, height, paddedSize, &spectrum, error);
+                return makeScalarSpectrumMetal(device, queue, pipelines, source, width, height, dims, &spectrum, error);
             })) {
             return false;
         }
         scalarSourceSpectrumCache.emplace(key, spectrum);
         *outSpectrum = spectrum;
+        if (fingerprint != 0) {
+            storePersistentMetalSourceSpectrum(device, "scalar:" + dims.key(), source, spectrum, fingerprint);
+        }
+        return true;
+    };
+    std::unordered_map<std::string, id<MTLBuffer>> scalarSourceSpectrumR2CCache;
+    std::unordered_map<std::string, std::shared_ptr<PersistentMetalKernelSpectrum>> kernelSpectrumR2CCache;
+    auto getScalarSourceSpectrumR2C = [&](id<MTLBuffer> source,
+                                          const PaddedFftDims& dims,
+                                          id<MTLBuffer>* outSpectrum) -> bool {
+        if (outSpectrum == nullptr) {
+            return false;
+        }
+        const std::string key = sourceSpectrumCacheKey(source, dims) + ":r2c";
+        auto it = scalarSourceSpectrumR2CCache.find(key);
+        if (it != scalarSourceSpectrumR2CCache.end()) {
+            ++timing.scalarSourceCacheHits;
+            *outSpectrum = it->second;
+            return true;
+        }
+        const std::uint64_t fingerprintGpu = fingerprintBufferGpu(
+            device, queue, pipelines, source,
+            static_cast<NSUInteger>(width) * static_cast<NSUInteger>(height), error);
+        const std::uint64_t fingerprint =
+            fingerprintGpu != 0 ? fingerprintGpu : fingerprintScalarBuffer(source, width, height);
+        {
+            const std::string persistentKey = "vkfft-r2c:" + dims.key();
+            id<MTLBuffer> persistentSpectrum = nil;
+            if (loadPersistentMetalSourceSpectrum(device, persistentKey, source, fingerprint, &persistentSpectrum)) {
+                ++timing.scalarSourceCacheHits;
+                *outSpectrum = persistentSpectrum;
+                scalarSourceSpectrumR2CCache.emplace(key, *outSpectrum);
+                return true;
+            }
+        }
+        id<MTLBuffer> spectrum = nil;
+        ++timing.scalarSourceCacheMisses;
+        if (!timeCall(timing.sourceFftMs, [&] {
+                return makeScalarSpectrumVkFFTR2CMetal(device, queue, pipelines, source, width, height, dims, &spectrum, error);
+            })) {
+            return false;
+        }
+        scalarSourceSpectrumR2CCache.emplace(key, spectrum);
+        *outSpectrum = spectrum;
+        if (fingerprint != 0) {
+            storePersistentMetalSourceSpectrum(device, "vkfft-r2c:" + dims.key(), source, spectrum, fingerprint);
+        }
+        return true;
+    };
+    auto getKernelSpectrumR2C = [&](const LensDiffKernel& kernel, const PaddedFftDims& dims, id<MTLBuffer>* outSpectrum) -> bool {
+        if (outSpectrum == nullptr) {
+            return false;
+        }
+        const std::string key = metalKernelSpectrumCacheKey(kernel, dims) + ":r2c";
+        auto it = kernelSpectrumR2CCache.find(key);
+        if (it != kernelSpectrumR2CCache.end() && it->second && it->second->spectrum != nil) {
+            ++timing.kernelCacheHits;
+            *outSpectrum = it->second->spectrum;
+            return true;
+        }
+        const std::string persistentKey = std::to_string(reinterpret_cast<std::uintptr_t>(device)) + ":" + key;
+        {
+            std::lock_guard<std::mutex> lock(gPersistentMetalR2CKernelSpectrumMutex);
+            auto persistent = gPersistentMetalR2CKernelSpectra.find(persistentKey);
+            if (persistent != gPersistentMetalR2CKernelSpectra.end() &&
+                persistent->second && persistent->second->spectrum != nil) {
+                ++timing.kernelCacheHits;
+                gPersistentMetalR2CKernelSpectrumStamps[persistentKey] = ++gPersistentMetalR2CKernelSpectrumStamp;
+                kernelSpectrumR2CCache.emplace(key, persistent->second);
+                *outSpectrum = persistent->second->spectrum;
+                return true;
+            }
+        }
+        id<MTLBuffer> spectrum = nil;
+        ++timing.kernelCacheMisses;
+        if (!timeCall(timing.kernelFftMs, [&] {
+                return makeKernelSpectrumVkFFTR2CMetal(device, queue, pipelines, kernel, dims, &spectrum, error);
+            })) {
+            return false;
+        }
+        auto entry = std::make_shared<PersistentMetalKernelSpectrum>();
+        entry->spectrum = spectrum;
+        entry->bytes = static_cast<std::size_t>(dims.paddedWidth + 2) *
+                       static_cast<std::size_t>(dims.paddedHeight) * sizeof(float);
+        {
+            std::lock_guard<std::mutex> lock(gPersistentMetalR2CKernelSpectrumMutex);
+            auto existing = gPersistentMetalR2CKernelSpectra.find(persistentKey);
+            if (existing != gPersistentMetalR2CKernelSpectra.end() && existing->second) {
+                gPersistentMetalR2CKernelSpectrumBytes -= existing->second->bytes;
+            }
+            const std::size_t r2cPersistentBudget = persistentMetalR2CKernelSpectrumBudgetBytes(device);
+            while (!gPersistentMetalR2CKernelSpectra.empty() &&
+                   gPersistentMetalR2CKernelSpectrumBytes + entry->bytes >
+                       r2cPersistentBudget) {
+                auto oldestKey = gPersistentMetalR2CKernelSpectra.end();
+                std::uint64_t oldestStamp = ~0ull;
+                for (auto candidate = gPersistentMetalR2CKernelSpectra.begin();
+                     candidate != gPersistentMetalR2CKernelSpectra.end(); ++candidate) {
+                    if (candidate->first == persistentKey) {
+                        continue;
+                    }
+                    auto stampIt = gPersistentMetalR2CKernelSpectrumStamps.find(candidate->first);
+                    const std::uint64_t stamp = stampIt == gPersistentMetalR2CKernelSpectrumStamps.end()
+                        ? 0
+                        : stampIt->second;
+                    if (stamp < oldestStamp) {
+                        oldestStamp = stamp;
+                        oldestKey = candidate;
+                    }
+                }
+                if (oldestKey == gPersistentMetalR2CKernelSpectra.end()) {
+                    break;
+                }
+                if (oldestKey->second) {
+                    gPersistentMetalR2CKernelSpectrumBytes -= oldestKey->second->bytes;
+                }
+                gPersistentMetalR2CKernelSpectrumStamps.erase(oldestKey->first);
+                gPersistentMetalR2CKernelSpectra.erase(oldestKey);
+            }
+            gPersistentMetalR2CKernelSpectra[persistentKey] = entry;
+            gPersistentMetalR2CKernelSpectrumStamps[persistentKey] = ++gPersistentMetalR2CKernelSpectrumStamp;
+            gPersistentMetalR2CKernelSpectrumBytes += entry->bytes;
+        }
+        kernelSpectrumR2CCache.emplace(key, entry);
+        *outSpectrum = entry->spectrum;
         return true;
     };
     auto convolveRgbSpectraToImage = [&](const RgbSourceSpectraMetal& sourceSpectra,
                                          const LensDiffKernel& kernel,
                                          id<MTLBuffer>* outBuffer) -> bool {
         id<MTLBuffer> kernelSpectrum = nil;
-        if (!getKernelSpectrum(kernel, sourceSpectra.paddedSize, &kernelSpectrum) ||
+        if (!getKernelSpectrum(kernel, sourceSpectra.dims, &kernelSpectrum) ||
             !timeCall(timing.convolutionMs, [&] {
                 return convolveRgbSpectrumStackToImageMetal(device, queue, pipelines, sourceSpectra.stack, kernelSpectrum, width, height,
-                                                           sourceSpectra.paddedSize, outBuffer, error);
+                                                           sourceSpectra.dims, outBuffer, error);
             })) {
             return false;
         }
@@ -4842,7 +7011,7 @@ bool RunLensDiffMetal(const LensDiffRenderRequest& request,
     };
     auto runRgbConvolutionFromSource = [&](id<MTLBuffer> source, const LensDiffKernel& kernel, id<MTLBuffer>* outBuffer) -> bool {
         RgbSourceSpectraMetal sourceSpectra {};
-        return buildRgbSourceSpectra(source, paddedFftSizeForKernel(kernel.size), &sourceSpectra) &&
+        return buildRgbSourceSpectra(source, paddedFftDimsForKernel(kernel.size), &sourceSpectra) &&
                convolveRgbSpectraToImage(sourceSpectra, kernel, outBuffer);
     };
     auto runShoulder = [&](id<MTLBuffer> image, float shoulder) -> bool {
@@ -4868,9 +7037,12 @@ bool RunLensDiffMetal(const LensDiffRenderRequest& request,
             else if (!useCore && useStructure) kernel = &bins[static_cast<std::size_t>(i)].structure;
             maxKernelSize = std::max(maxKernelSize, kernel->size);
         }
-        const int paddedSize = paddedFftSizeForKernel(maxKernelSize);
+        const PaddedFftDims dims = paddedFftDimsForKernel(maxKernelSize);
+        const char* metalR2CEnv = std::getenv("LENSDIFF_METAL_VKFFT_R2C");
+        const bool useR2C = metalR2CEnv == nullptr ? true : std::strcmp(metalR2CEnv, "0") != 0;
         id<MTLBuffer> driverSpectrum = nil;
-        if (!getScalarSourceSpectrum(driverSource, paddedSize, &driverSpectrum)) {
+        if (useR2C ? !getScalarSourceSpectrumR2C(driverSource, dims, &driverSpectrum)
+                   : !getScalarSourceSpectrum(driverSource, dims, &driverSpectrum)) {
             return false;
         }
         std::vector<id<MTLBuffer>> kernelSpectra;
@@ -4880,27 +7052,35 @@ bool RunLensDiffMetal(const LensDiffRenderRequest& request,
             if (useCore && !useStructure) kernel = &bins[static_cast<std::size_t>(i)].core;
             else if (!useCore && useStructure) kernel = &bins[static_cast<std::size_t>(i)].structure;
             id<MTLBuffer> kernelSpectrum = nil;
-            if (!getKernelSpectrum(*kernel, paddedSize, &kernelSpectrum)) {
+            if (useR2C ? !getKernelSpectrumR2C(*kernel, dims, &kernelSpectrum)
+                       : !getKernelSpectrum(*kernel, dims, &kernelSpectrum)) {
                 return false;
             }
             kernelSpectra.push_back(kernelSpectrum);
         }
-        if (!timeCall(timing.convolutionMs, [&] {
-                return convolveScalarSpectrumToPlanesStackMetal(device, queue, pipelines, driverSpectrum, kernelSpectra, width, height,
-                                                               paddedSize, &planes, error);
-            })) {
-            return false;
-        }
-        *outBuffer = makeRgbaBuffer();
         SpectralMapParamsGpu spectralParams {};
         spectralParams.width = width;
         spectralParams.height = height;
         spectralParams.binCount = zoneSpectrumConfig.binCount;
         spectralParams.chromaticAffectsLuma = params.chromaticAffectsLuma ? 1 : 0;
-        spectralParams.spectrumForce = static_cast<float>(params.spectrumForce);
+        spectralParams.spectrumForce = static_cast<float>(std::clamp(params.spectrumForce, 0.0, 1.0));
         spectralParams.spectrumSaturation = static_cast<float>(std::max(0.0, params.spectrumSaturation));
         std::copy(zoneSpectrumConfig.naturalMatrix.begin(), zoneSpectrumConfig.naturalMatrix.end(), spectralParams.naturalMatrix);
         std::copy(zoneSpectrumConfig.styleMatrix.begin(), zoneSpectrumConfig.styleMatrix.end(), spectralParams.styleMatrix);
+        if (useR2C) {
+            *outBuffer = nil;
+            return timeCall(timing.convolutionMs, [&] {
+                return convolveScalarSpectrumVkFFTR2CToImageMetal(device, queue, pipelines, driverSpectrum, kernelSpectra,
+                                                                 width, height, dims, spectralParams, outBuffer, error);
+            });
+        }
+        if (!timeCall(timing.convolutionMs, [&] {
+                return convolveScalarSpectrumToPlanesStackMetal(device, queue, pipelines, driverSpectrum, kernelSpectra, width, height,
+                                                                dims, &planes, error);
+            })) {
+            return false;
+        }
+        *outBuffer = makeRgbaBuffer();
         id<MTLBuffer> spectralParamsBuffer = makeParamBuffer(device, spectralParams, error);
         for (int i = activeBins; i < kLensDiffMaxSpectralBins; ++i) {
             planes[static_cast<std::size_t>(i)] = planes[0];
@@ -4917,11 +7097,26 @@ bool RunLensDiffMetal(const LensDiffRenderRequest& request,
                               id<MTLBuffer>* outCore,
                               id<MTLBuffer>* outStructure) -> bool {
         if (params.spectralMode == LensDiffSpectralMode::Mono) {
+            const char* monoR2CEnv = std::getenv("LENSDIFF_METAL_VKFFT_R2C");
+            const bool useMonoR2C = monoR2CEnv == nullptr ? true : std::strcmp(monoR2CEnv, "0") != 0;
+            if (!splitMode && outCore == nullptr && outStructure == nullptr && useMonoR2C) {
+                const PaddedFftDims monoDims = paddedFftDimsForKernel(bins.front().full.size);
+                id<MTLBuffer> kernelSpectrum = nil;
+                if (!getKernelSpectrumR2C(bins.front().full, monoDims, &kernelSpectrum)) {
+                    return false;
+                }
+                *outEffect = nil;
+                return timeCall(timing.convolutionMs, [&] {
+                    return convolveMonoRgbVkFFTR2CToImageMetal(
+                        device, queue, pipelines, redistributed, kernelSpectrum,
+                        width, height, monoDims, 0.0f, outEffect, error);
+                });
+            }
             int monoMaxKernelSize = bins.front().full.size;
             if (splitMode || outCore != nullptr) monoMaxKernelSize = std::max(monoMaxKernelSize, bins.front().core.size);
             if (splitMode || outStructure != nullptr) monoMaxKernelSize = std::max(monoMaxKernelSize, bins.front().structure.size);
             RgbSourceSpectraMetal redistributedSpectra {};
-            if (!buildRgbSourceSpectra(redistributed, paddedFftSizeForKernel(monoMaxKernelSize), &redistributedSpectra)) {
+            if (!buildRgbSourceSpectra(redistributed, paddedFftDimsForKernel(monoMaxKernelSize), &redistributedSpectra)) {
                 return false;
             }
             auto convolveRedistributed = [&](const LensDiffKernel& kernel, id<MTLBuffer>* outBuffer) {
@@ -4992,7 +7187,9 @@ bool RunLensDiffMetal(const LensDiffRenderRequest& request,
     id<MTLBuffer> finalBuffer = nil;
 
     if (cache.fieldZones.empty()) {
-        if (!renderFromBins(cache.bins, &effectBuffer, needCore ? &coreBuffer : nullptr, needStructure ? &structureBuffer : nullptr)) {
+        if (!renderFromBins(cache.bins, &effectBuffer,
+                            needCoreOutput ? &coreBuffer : nullptr,
+                            needStructureOutput ? &structureBuffer : nullptr)) {
             return false;
         }
     } else {
@@ -5000,8 +7197,8 @@ bool RunLensDiffMetal(const LensDiffRenderRequest& request,
         timing.fieldZoneBatchDepth = std::max(timing.fieldZoneBatchDepth, static_cast<int>(cache.fieldZones.size()));
         effectBuffer = makeRgbaBuffer();
         if (effectBuffer == nil || !zeroRgbaBuffer(effectBuffer) ||
-            (needCore && ((coreBuffer = makeRgbaBuffer()) == nil || !zeroRgbaBuffer(coreBuffer))) ||
-            (needStructure && ((structureBuffer = makeRgbaBuffer()) == nil || !zeroRgbaBuffer(structureBuffer)))) {
+            (needCoreOutput && ((coreBuffer = makeRgbaBuffer()) == nil || !zeroRgbaBuffer(coreBuffer))) ||
+            (needStructureOutput && ((structureBuffer = makeRgbaBuffer()) == nil || !zeroRgbaBuffer(structureBuffer)))) {
             return false;
         }
         id<MTLCommandBuffer> fieldBlendCommandBuffer = [queue commandBuffer];
@@ -5011,6 +7208,154 @@ bool RunLensDiffMetal(const LensDiffRenderRequest& request,
             return false;
         }
         ++renderCounters.commandBufferCount;
+        // Stacked Mono: one batched convolution for all zones instead of
+        // one renderFromBins (and several commitAndWait) per zone.
+        bool stackedDone = false;
+        if (params.spectralMode == LensDiffSpectralMode::Mono && !splitMode &&
+            !needCore && !needStructure && cache.fieldZones.size() == 9U) {
+            int maxKernelSize = 1;
+            for (const auto& zone : cache.fieldZones) {
+                if (!zone.bins.empty()) {
+                    maxKernelSize = std::max(maxKernelSize, zone.bins.front().full.size);
+                }
+            }
+            RgbSourceSpectraMetal stackedSpectra {};
+            std::vector<id<MTLBuffer>> stackedKernelSpectra;
+            stackedKernelSpectra.reserve(cache.fieldZones.size());
+            id<MTLBuffer> zoneStack = nil;
+            if (buildRgbSourceSpectra(redistributed, paddedFftDimsForKernel(maxKernelSize), &stackedSpectra)) {
+                for (const auto& zone : cache.fieldZones) {
+                    id<MTLBuffer> kernelSpectrum = nil;
+                    if (zone.bins.empty() ||
+                        !getKernelSpectrum(zone.bins.front().full, stackedSpectra.dims, &kernelSpectrum)) {
+                        kernelSpectrum = nil;
+                        break;
+                    }
+                    stackedKernelSpectra.push_back(kernelSpectrum);
+                }
+            }
+            if (stackedSpectra.stack != nil &&
+                stackedKernelSpectra.size() == cache.fieldZones.size() &&
+                timeCall(timing.convolutionMs, [&] {
+                    return convolveRgbFieldStackMetal(device, queue, pipelines, stackedSpectra.stack,
+                                                      stackedKernelSpectra, width, height,
+                                                      stackedSpectra.dims, &zoneStack, error);
+                })) {
+                int zoneIndex = 0;
+                for (const auto& zone : cache.fieldZones) {
+                    const FieldBlendParamsGpu blendParams {width, height, zone.zoneX, zone.zoneY, 1.0f};
+                    id<MTLBuffer> blendParamsBuffer = makeParamBuffer(device, blendParams, error);
+                    if (blendParamsBuffer == nil) {
+                        return false;
+                    }
+                    [fieldBlendEncoder setBuffer:zoneStack offset:rgbaBytes * static_cast<NSUInteger>(zoneIndex) atIndex:0];
+                    [fieldBlendEncoder setBuffer:effectBuffer offset:0 atIndex:1];
+                    [fieldBlendEncoder setBuffer:blendParamsBuffer offset:0 atIndex:2];
+                    dispatch2d(fieldBlendEncoder, pipelines->accumulateWeighted, width, height);
+                    ++zoneIndex;
+                }
+                stackedDone = true;
+            }
+        }
+        bool splitFusedDone = false;
+        {
+            const char* metalR2CEnv = std::getenv("LENSDIFF_METAL_VKFFT_R2C");
+            const bool metalR2CRequested =
+                metalR2CEnv == nullptr || std::strcmp(metalR2CEnv, "0") != 0;
+            bool splitFusedSelected =
+                splitMode && needCore && needStructure && metalR2CRequested &&
+                metalSplitFusedEnabled() &&
+                (params.spectralMode == LensDiffSpectralMode::Spectral5 ||
+                 params.spectralMode == LensDiffSpectralMode::Spectral9) &&
+                !cache.fieldZones.empty();
+            if (splitFusedSelected) {
+                for (const auto& zone : cache.fieldZones) {
+                    const int binCount = std::min<int>(
+                        static_cast<int>(zone.bins.size()), kLensDiffMaxSpectralBins);
+                    if (binCount <= 0) {
+                        splitFusedSelected = false;
+                        break;
+                    }
+                    for (int i = 0; i < binCount; ++i) {
+                        if (zone.bins[static_cast<std::size_t>(i)].core.size <= 0 ||
+                            zone.bins[static_cast<std::size_t>(i)].structure.size <= 0) {
+                            splitFusedSelected = false;
+                            break;
+                        }
+                    }
+                    if (!splitFusedSelected) break;
+                }
+            }
+            if (splitFusedSelected) {
+                for (const auto& zone : cache.fieldZones) {
+                    const int binCount = std::min<int>(
+                        static_cast<int>(zone.bins.size()), kLensDiffMaxSpectralBins);
+                    int maxKernelSize = 1;
+                    for (int i = 0; i < binCount; ++i) {
+                        const LensDiffPsfBin& bin = zone.bins[static_cast<std::size_t>(i)];
+                        maxKernelSize = std::max(maxKernelSize, bin.core.size);
+                        maxKernelSize = std::max(maxKernelSize, bin.structure.size);
+                    }
+                    const PaddedFftDims dims = paddedFftDimsForKernel(maxKernelSize);
+                    id<MTLBuffer> driverSpectrum = nil;
+                    if (!getScalarSourceSpectrumR2C(driver, dims, &driverSpectrum)) {
+                        return false;
+                    }
+                    std::vector<id<MTLBuffer>> coreKernelSpectra;
+                    std::vector<id<MTLBuffer>> structureKernelSpectra;
+                    coreKernelSpectra.reserve(static_cast<std::size_t>(binCount));
+                    structureKernelSpectra.reserve(static_cast<std::size_t>(binCount));
+                    for (int i = 0; i < binCount; ++i) {
+                        const LensDiffPsfBin& bin = zone.bins[static_cast<std::size_t>(i)];
+                        id<MTLBuffer> coreSpectrum = nil;
+                        id<MTLBuffer> structureSpectrum = nil;
+                        if (!getKernelSpectrumR2C(bin.core, dims, &coreSpectrum) ||
+                            !getKernelSpectrumR2C(bin.structure, dims, &structureSpectrum)) {
+                            return false;
+                        }
+                        coreKernelSpectra.push_back(coreSpectrum);
+                        structureKernelSpectra.push_back(structureSpectrum);
+                    }
+                    const LensDiffSpectrumConfig zoneConfig =
+                        BuildLensDiffSpectrumConfig(params, zone.bins);
+                    SpectralMapParamsGpu spectralParams {};
+                    spectralParams.width = width;
+                    spectralParams.height = height;
+                    spectralParams.binCount = zoneConfig.binCount;
+                    spectralParams.chromaticAffectsLuma = params.chromaticAffectsLuma ? 1 : 0;
+                    spectralParams.spectrumForce = static_cast<float>(std::clamp(params.spectrumForce, 0.0, 1.0));
+                    spectralParams.spectrumSaturation = static_cast<float>(std::max(0.0, params.spectrumSaturation));
+                    std::copy(zoneConfig.naturalMatrix.begin(), zoneConfig.naturalMatrix.end(),
+                              spectralParams.naturalMatrix);
+                    std::copy(zoneConfig.styleMatrix.begin(), zoneConfig.styleMatrix.end(),
+                              spectralParams.styleMatrix);
+                    if (!timeCall(timing.convolutionMs, [&] {
+                            return convolveScalarSpectrumVkFFTR2CSplitAccumulateMetal(
+                                device, queue, pipelines, driverSpectrum,
+                                coreKernelSpectra, structureKernelSpectra,
+                                width, height, dims, spectralParams, params,
+                                zone.zoneX, zone.zoneY,
+                                effectBuffer, coreBuffer, structureBuffer, error);
+                        })) {
+                        return false;
+                    }
+                    // Drop this zone's render-local strong references so the
+                    // bounded persistent cache is the only cross-zone
+                    // retention; otherwise a 9-zone split render would pin
+                    // every generated kernel spectrum for the whole frame
+                    // even when the persistent LRU evicted it.
+                    for (int i = 0; i < binCount; ++i) {
+                        const LensDiffPsfBin& bin = zone.bins[static_cast<std::size_t>(i)];
+                        kernelSpectrumR2CCache.erase(
+                            metalKernelSpectrumCacheKey(bin.core, dims) + ":r2c");
+                        kernelSpectrumR2CCache.erase(
+                            metalKernelSpectrumCacheKey(bin.structure, dims) + ":r2c");
+                    }
+                }
+                splitFusedDone = true;
+            }
+        }
+        if (!stackedDone && !splitFusedDone) {
         for (const auto& zone : cache.fieldZones) {
             id<MTLBuffer> zoneEffect = nil;
             id<MTLBuffer> zoneCore = nil;
@@ -5022,10 +7367,11 @@ bool RunLensDiffMetal(const LensDiffRenderRequest& request,
             id<MTLBuffer> blendParamsBuffer = makeParamBuffer(device, blendParams, error);
             if (blendParamsBuffer == nil ||
                 !encode2dDispatch(fieldBlendEncoder, pipelines->accumulateWeighted, @[zoneEffect, effectBuffer, blendParamsBuffer], width, height) ||
-                (needCore && !encode2dDispatch(fieldBlendEncoder, pipelines->accumulateWeighted, @[zoneCore, coreBuffer, blendParamsBuffer], width, height)) ||
-                (needStructure && !encode2dDispatch(fieldBlendEncoder, pipelines->accumulateWeighted, @[zoneStructure, structureBuffer, blendParamsBuffer], width, height))) {
+                (needCoreOutput && !encode2dDispatch(fieldBlendEncoder, pipelines->accumulateWeighted, @[zoneCore, coreBuffer, blendParamsBuffer], width, height)) ||
+                (needStructureOutput && !encode2dDispatch(fieldBlendEncoder, pipelines->accumulateWeighted, @[zoneStructure, structureBuffer, blendParamsBuffer], width, height))) {
                 return false;
             }
+        }
         }
         [fieldBlendEncoder endEncoding];
         if (!commitAndWaitCounted(&renderCounters, fieldBlendCommandBuffer, error)) {
@@ -5036,17 +7382,20 @@ bool RunLensDiffMetal(const LensDiffRenderRequest& request,
                                    .count();
     }
 
+    // Energy preserve: the effect scale is folded into the composite
+    // kernel when the final image is rendered (scatter, fringe and
+    // combine are linear in RGB), saving a full-frame read+write pass.
+    float deferredPreserveScale = 1.0f;
     if (params.energyMode == LensDiffEnergyMode::Preserve && effectBuffer != nil) {
         id<MTLBuffer> inputEnergyBuffer = nil;
         id<MTLBuffer> effectEnergyBuffer = nil;
         id<MTLBuffer> preserveScaleBuffer = makeSizedBuffer(sizeof(float));
         const PreserveScaleParamsGpu preserveScaleParams {1e-6f};
-        const DynamicScaleParamsGpu dynamicScaleParams {width, height};
         id<MTLBuffer> preserveScaleParamsBuffer = makeParamBuffer(device, preserveScaleParams, error);
-        id<MTLBuffer> dynamicScaleParamsBuffer = makeParamBuffer(device, dynamicScaleParams, error);
-        if (preserveScaleBuffer == nil || preserveScaleParamsBuffer == nil || dynamicScaleParamsBuffer == nil) {
+        if (preserveScaleBuffer == nil || preserveScaleParamsBuffer == nil) {
             return false;
         }
+        const bool preserveScaleDeferred = params.debugView == LensDiffDebugView::Final;
         id<MTLCommandBuffer> preserveCommandBuffer = [queue commandBuffer];
         ++renderCounters.commandBufferCount;
         id<MTLComputeCommandEncoder> preserveEncoder = [preserveCommandBuffer computeCommandEncoder];
@@ -5055,34 +7404,102 @@ bool RunLensDiffMetal(const LensDiffRenderRequest& request,
                         encode1dDispatch(preserveEncoder,
                                          pipelines->computePreserveScale,
                                          @[inputEnergyBuffer, effectEnergyBuffer, preserveScaleBuffer, preserveScaleParamsBuffer],
-                                         1) &&
-                        encode2dDispatch(preserveEncoder,
-                                         pipelines->scaleRgbDynamic,
-                                         @[effectBuffer, preserveScaleBuffer, dynamicScaleParamsBuffer],
-                                         width,
-                                         height);
+                                         1);
         [preserveEncoder endEncoding];
         if (!ok || !commitAndWaitCounted(&renderCounters, preserveCommandBuffer, error)) {
             return false;
+        }
+        if (preserveScaleDeferred) {
+            deferredPreserveScale = *static_cast<const float*>(preserveScaleBuffer.contents);
+        } else {
+            const DynamicScaleParamsGpu dynamicScaleParams {width, height};
+            id<MTLBuffer> dynamicScaleParamsBuffer = makeParamBuffer(device, dynamicScaleParams, error);
+            if (dynamicScaleParamsBuffer == nil ||
+                !encode2d(pipelines->scaleRgbDynamic,
+                          @[effectBuffer, preserveScaleBuffer, dynamicScaleParamsBuffer],
+                          width,
+                          height)) {
+                return false;
+            }
         }
     }
 
     const double scatterRadiusPx = ResolveLensDiffScatterRadiusPx(params);
     const bool scatterActive = params.scatterAmount > 1e-6 && scatterRadiusPx > 0.25;
-    if (scatterActive || params.debugView == LensDiffDebugView::Scatter) {
+    const bool scatterDebug = params.debugView == LensDiffDebugView::Scatter;
+    if (scatterActive || scatterDebug) {
         if (scatterActive) {
-            const LensDiffKernel scatterKernel = buildGaussianKernelHost(static_cast<float>(scatterRadiusPx));
-            if (!runRgbConvolutionFromSource(effectBuffer, scatterKernel, &scatterPreview)) {
-                return false;
+            const char* metalScatterSpatialEnv = std::getenv("LENSDIFF_METAL_SCATTER_SPATIAL");
+            const bool useSpatialScatter = scatterRadiusPx <= 256.0 &&
+                (metalScatterSpatialEnv == nullptr || std::strcmp(metalScatterSpatialEnv, "0") != 0);
+            if (useSpatialScatter) {
+                // Separable spatial Gaussian with the same discrete
+                // kernel as the FFT path; the vertical pass folds in
+                // the combine (effect + amount * blur) unless the
+                // scatter preview is the debug output.
+                if (scatterDebug) {
+                    scatterPreview = makeRgbaBuffer();
+                    if (scatterPreview == nil) {
+                        return false;
+                    }
+                }
+                const std::vector<float> kernel1d =
+                    buildGaussian1DHost(static_cast<float>(scatterRadiusPx));
+                const int kernelRadius = static_cast<int>((kernel1d.size() - 1) / 2U);
+                id<MTLBuffer> scatterTmp = makeRgbaBuffer();
+                id<MTLBuffer> kernel1dBuffer = makeSharedBufferWithBytes(
+                    device, kernel1d.data(), kernel1d.size() * sizeof(float), error);
+                const ScatterParamsGpu horizParams {width, height, kernelRadius, 0, 0.0f};
+                id<MTLBuffer> horizParamsBuffer = makeParamBuffer(device, horizParams, error);
+                const ScatterParamsGpu vertParams {
+                    width, height, kernelRadius, scatterDebug ? 0 : 1,
+                    static_cast<float>(std::max(0.0, params.scatterAmount))};
+                id<MTLBuffer> vertParamsBuffer = makeParamBuffer(device, vertParams, error);
+                if (scatterTmp == nil || kernel1dBuffer == nil || horizParamsBuffer == nil || vertParamsBuffer == nil) {
+                    return false;
+                }
+                id<MTLCommandBuffer> commandBuffer = [queue commandBuffer];
+                ++renderCounters.commandBufferCount;
+                id<MTLComputeCommandEncoder> encoder = [commandBuffer computeCommandEncoder];
+                const bool wideScatter = kernelRadius > 128;
+                [encoder setBuffer:effectBuffer offset:0 atIndex:0];
+                [encoder setBuffer:scatterTmp offset:0 atIndex:1];
+                [encoder setBuffer:kernel1dBuffer offset:0 atIndex:2];
+                [encoder setBuffer:horizParamsBuffer offset:0 atIndex:3];
+                dispatchThreadgroups2d(encoder,
+                                       wideScatter ? pipelines->scatterHorizontalWide : pipelines->scatterHorizontal,
+                                       (width + 511) / 512, height, 128, 1);
+                id<MTLBuffer> verticalDst = scatterDebug ? scatterPreview : effectBuffer;
+                [encoder setBuffer:scatterTmp offset:0 atIndex:0];
+                [encoder setBuffer:verticalDst offset:0 atIndex:1];
+                [encoder setBuffer:verticalDst offset:0 atIndex:2];
+                [encoder setBuffer:kernel1dBuffer offset:0 atIndex:3];
+                [encoder setBuffer:vertParamsBuffer offset:0 atIndex:4];
+                if (wideScatter) {
+                    dispatchThreadgroups2d(encoder, pipelines->scatterVerticalWide,
+                                           (width + 7) / 8, (height + 15) / 16, 8, 8);
+                } else {
+                    dispatchThreadgroups2d(encoder, pipelines->scatterVertical,
+                                           (width + 15) / 16, (height + 63) / 64, 16, 8);
+                }
+                [encoder endEncoding];
+                if (!commitAndWaitCounted(&renderCounters, commandBuffer, error)) {
+                    return false;
+                }
+            } else {
+                const LensDiffKernel scatterKernel = buildGaussianKernelHost(static_cast<float>(scatterRadiusPx));
+                if (!runRgbConvolutionFromSource(effectBuffer, scatterKernel, &scatterPreview)) {
+                    return false;
+                }
+                const CombineParamsGpu combineParams {width, height, 1.0f, static_cast<float>(std::max(0.0, params.scatterAmount))};
+                id<MTLBuffer> combineParamsBuffer = makeParamBuffer(device, combineParams, error);
+                id<MTLBuffer> combinedEffect = makeRgbaBuffer();
+                if (combineParamsBuffer == nil || combinedEffect == nil ||
+                    !encode2d(pipelines->combine, @[effectBuffer, scatterPreview, combinedEffect, combineParamsBuffer], width, height)) {
+                    return false;
+                }
+                effectBuffer = combinedEffect;
             }
-            const CombineParamsGpu combineParams {width, height, 1.0f, static_cast<float>(std::max(0.0, params.scatterAmount))};
-            id<MTLBuffer> combineParamsBuffer = makeParamBuffer(device, combineParams, error);
-            id<MTLBuffer> combinedEffect = makeRgbaBuffer();
-            if (combineParamsBuffer == nil || combinedEffect == nil ||
-                !encode2d(pipelines->combine, @[effectBuffer, scatterPreview, combinedEffect, combineParamsBuffer], width, height)) {
-                return false;
-            }
-            effectBuffer = combinedEffect;
         } else {
             scatterPreview = makeRgbaBuffer();
             if (scatterPreview == nil || !zeroRgbaBuffer(scatterPreview)) {
@@ -5093,21 +7510,33 @@ bool RunLensDiffMetal(const LensDiffRenderRequest& request,
 
     const double creativeFringePx = ResolveLensDiffCreativeFringePx(params);
     const bool creativeFringeActive = creativeFringePx > 1e-6;
-    if (creativeFringeActive || params.debugView == LensDiffDebugView::CreativeFringe) {
-        id<MTLBuffer> fringedEffect = makeRgbaBuffer();
-        creativeFringePreview = makeRgbaBuffer();
-        const FringeParamsGpu fringeParams {width, height, static_cast<float>(std::max(0.0, creativeFringePx))};
-        id<MTLBuffer> fringeParamsBuffer = makeParamBuffer(device, fringeParams, error);
-        if (fringedEffect == nil || creativeFringePreview == nil || fringeParamsBuffer == nil) {
-            return false;
-        }
+    const bool creativeFringeDebug = params.debugView == LensDiffDebugView::CreativeFringe;
+    if (creativeFringeActive || creativeFringeDebug) {
         if (creativeFringeActive) {
-            if (!encode2d(pipelines->creativeFringe, @[effectBuffer, fringedEffect, creativeFringePreview, fringeParamsBuffer], width, height)) {
+            id<MTLBuffer> fringedEffect = makeRgbaBuffer();
+            if (creativeFringeDebug) {
+                creativeFringePreview = makeRgbaBuffer();
+            }
+            const FringeParamsGpu fringeParams {
+                width, height, static_cast<float>(std::max(0.0, creativeFringePx)), creativeFringeDebug ? 1 : 0};
+            id<MTLBuffer> fringeParamsBuffer = makeParamBuffer(device, fringeParams, error);
+            if (fringedEffect == nil || (creativeFringeDebug && creativeFringePreview == nil) || fringeParamsBuffer == nil) {
+                return false;
+            }
+            // Swap the buffers instead of copying the fringed result
+            // back over `effect`; skip preview writes unless debug.
+            id<MTLBuffer> previewTarget = creativeFringeDebug ? creativeFringePreview : fringedEffect;
+            if (!encode2d(pipelines->creativeFringe,
+                          @[effectBuffer, fringedEffect, previewTarget, fringeParamsBuffer],
+                          width, height)) {
                 return false;
             }
             effectBuffer = fringedEffect;
-        } else if (!zeroRgbaBuffer(creativeFringePreview)) {
-            return false;
+        } else {
+            creativeFringePreview = makeRgbaBuffer();
+            if (creativeFringePreview == nil || !zeroRgbaBuffer(creativeFringePreview)) {
+                return false;
+            }
         }
     }
 
@@ -5118,8 +7547,54 @@ bool RunLensDiffMetal(const LensDiffRenderRequest& request,
         ? effectGain
         : static_cast<float>(std::max(0.0, params.coreCompensation));
 
+    // Direct output path: when the destination is the full contiguous
+    // frame, composite and output encoding run in one pass straight
+    // into the host destination buffer.
+    bool directCompositeOutput = false;
+    NSUInteger directCompositeOffset = 0;
+    if (params.debugView == LensDiffDebugView::Final && !resolutionAwareActive && request.dst.data != nullptr) {
+        const LensDiffImageRect directRect = intersectRect(request.renderWindow, request.dst.bounds);
+        const int srcOffsetX = directRect.x1 - request.src.bounds.x1;
+        const int srcOffsetY = directRect.y1 - request.src.bounds.y1;
+        if (directRect.width() == nativeWidth && directRect.height() == nativeHeight &&
+            srcOffsetX == 0 && srcOffsetY == 0 &&
+            static_cast<std::size_t>(request.dst.rowBytes) ==
+                static_cast<std::size_t>(nativeWidth) * 4u * sizeof(float)) {
+            const std::size_t byteOffset =
+                static_cast<std::size_t>(directRect.y1 - request.dst.bounds.y1) *
+                    static_cast<std::size_t>(request.dst.rowBytes) +
+                static_cast<std::size_t>(directRect.x1 - request.dst.bounds.x1) * 4u * sizeof(float);
+            if (byteOffset + nativeRgbaBytes <= dstBuffer.length) {
+                directCompositeOutput = true;
+                directCompositeOffset = byteOffset;
+            }
+        }
+    }
+
     if (params.debugView == LensDiffDebugView::Final) {
         const auto compositeStart = std::chrono::steady_clock::now();
+        if (directCompositeOutput) {
+            const CompositePackedParamsGpu packedParams {
+                width, height, effectGain, coreCompensation, maxRedistributedSubtractScale,
+                deferredPreserveScale, static_cast<int>(params.inputTransfer), 0};
+            id<MTLBuffer> packedParamsBuffer = makeParamBuffer(device, packedParams, error);
+            if (packedParamsBuffer == nil) {
+                return false;
+            }
+            id<MTLCommandBuffer> directCommandBuffer = [queue commandBuffer];
+            ++renderCounters.commandBufferCount;
+            id<MTLComputeCommandEncoder> directEncoder = [directCommandBuffer computeCommandEncoder];
+            [directEncoder setBuffer:linearSrcNative offset:0 atIndex:0];
+            [directEncoder setBuffer:redistributed offset:0 atIndex:1];
+            [directEncoder setBuffer:effectBuffer offset:0 atIndex:2];
+            [directEncoder setBuffer:dstBuffer offset:directCompositeOffset atIndex:3];
+            [directEncoder setBuffer:packedParamsBuffer offset:0 atIndex:4];
+            dispatch2d(directEncoder, pipelines->compositeToPacked, width, height);
+            [directEncoder endEncoding];
+            if (!commitAndWaitCounted(&renderCounters, directCommandBuffer, error)) {
+                return false;
+            }
+        } else {
         id<MTLBuffer> compositeRedistributed = redistributed;
         id<MTLBuffer> compositeEffect = effectBuffer;
         int compositeWidth = width;
@@ -5134,7 +7609,8 @@ bool RunLensDiffMetal(const LensDiffRenderRequest& request,
             }
         }
         finalBuffer = resolutionAwareActive ? makeNativeRgbaBuffer() : makeRgbaBuffer();
-        const CompositeParamsGpu compositeParams {compositeWidth, compositeHeight, effectGain, coreCompensation, maxRedistributedSubtractScale};
+        const CompositeParamsGpu compositeParams {compositeWidth, compositeHeight, effectGain, coreCompensation, maxRedistributedSubtractScale,
+                                                  deferredPreserveScale};
         id<MTLBuffer> compositeParamsBuffer = makeParamBuffer(device, compositeParams, error);
         if (finalBuffer == nil || compositeRedistributed == nil || compositeEffect == nil || compositeParamsBuffer == nil) {
             return false;
@@ -5159,6 +7635,7 @@ bool RunLensDiffMetal(const LensDiffRenderRequest& request,
                              compositeWidth,
                              compositeHeight)) {
             return false;
+        }
         }
         timing.compositeOutputMs += std::chrono::duration_cast<std::chrono::duration<double, std::milli>>(
                                         std::chrono::steady_clock::now() - compositeStart)
@@ -5262,7 +7739,7 @@ bool RunLensDiffMetal(const LensDiffRenderRequest& request,
             break;
         case LensDiffDebugView::Final:
         default:
-            outputOk = encodeOutputRgba(finalBuffer);
+            outputOk = directCompositeOutput ? true : encodeOutputRgba(finalBuffer);
             break;
     }
     timing.compositeOutputMs += std::chrono::duration_cast<std::chrono::duration<double, std::milli>>(

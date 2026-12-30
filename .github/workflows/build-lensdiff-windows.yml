@@ -97,7 +97,7 @@ jobs:
 
       - name: Configure
         run: |
-          cmd /c "call ""$env:VSDEVCMD"" -arch=x64 -host_arch=x64 && cmake -S . -B build-win -G Ninja -DCMAKE_BUILD_TYPE=Release -DCUDAToolkit_ROOT=""$env:CUDA_PATH"" -DCMAKE_CUDA_COMPILER=""$env:CUDA_PATH\\bin\\nvcc.exe"" -DCMAKE_CUDA_ARCHITECTURES=""61;75;86;89"""
+          cmd /c "call ""$env:VSDEVCMD"" -arch=x64 -host_arch=x64 && cmake -S . -B build-win -G Ninja -DCMAKE_BUILD_TYPE=Release -DCUDAToolkit_ROOT=""$env:CUDA_PATH"" -DCMAKE_CUDA_COMPILER=""$env:CUDA_PATH\\bin\\nvcc.exe"" -DCMAKE_CUDA_ARCHITECTURES=""61;75;80;86;89;100;120"""
 
       - name: Build
         run: |
@@ -111,9 +111,17 @@ jobs:
           if (!(Test-Path "bundle/LensDiff.ofx.bundle/Contents/Resources/com.moazelgabry.LensDiff.png")) {
             throw "Missing Windows bundle icon resource"
           }
-          $cudaObjects = Get-ChildItem "build-win" -Recurse -Filter "LensDiffCuda.cu.obj" -ErrorAction SilentlyContinue
-          if (-not $cudaObjects) {
-            throw "Plugin CUDA object was not built."
+          $expectedObjects = @(
+            "LensDiffCuda.cu.obj",
+            "LensDiffCudaVkFFT.cu.obj",
+            "LensDiffOpenCL.cpp.obj",
+            "LensDiffOpenCLVkFFT.cpp.obj"
+          )
+          foreach ($objectName in $expectedObjects) {
+            $objects = Get-ChildItem "build-win" -Recurse -Filter $objectName -ErrorAction SilentlyContinue
+            if (-not $objects) {
+              throw "Plugin object was not built: $objectName"
+            }
           }
 
       - name: Package Windows portable bundle

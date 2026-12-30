@@ -41,6 +41,7 @@ float EstimateLensDiffFirstMinimumRadius(const std::vector<float>& shiftedRawPsf
 std::vector<float> GetLensDiffSpectralWavelengths(LensDiffSpectralMode mode);
 std::shared_ptr<const std::vector<float>> GetLensDiffReferenceRawPsfCached(int pupilSize,
                                                                            int rawPsfSize);
+float GetLensDiffReferenceFirstZeroRadiusCached(int pupilSize, int rawPsfSize);
 
 void FinalizeLensDiffPsfBankFromRawPsf(const LensDiffParams& params,
                                        const LensDiffPsfBankKey& key,
@@ -56,7 +57,19 @@ void FinalizeLensDiffPsfBankFromBaseKernels(const LensDiffParams& params,
                                             int pupilSize,
                                             const std::vector<float>& wavelengths,
                                             std::vector<LensDiffKernel> baseKernels,
-                                            LensDiffPsfBankCache& cache);
+                                            LensDiffPsfBankCache& cache,
+                                            bool keepCoreStructure = true);
+
+struct LensDiffPsfBankFinalizeInput {
+    const LensDiffParams* params = nullptr;
+    const LensDiffPsfBankKey* key = nullptr;
+    const std::vector<float>* wavelengths = nullptr;
+    const std::vector<LensDiffKernel>* baseKernels = nullptr;
+    LensDiffPsfBankCache* cache = nullptr;
+};
+
+void FinalizeLensDiffPsfBanksFromBaseKernels(const std::vector<LensDiffPsfBankFinalizeInput>& banks,
+                                             bool keepCoreStructure);
 
 void EnsureLensDiffPsfBank(const LensDiffParams& params,
                            LensDiffPsfBankCache& cache);

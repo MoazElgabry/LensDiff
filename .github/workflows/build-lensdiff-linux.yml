@@ -47,7 +47,14 @@ jobs:
       - name: Install dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y cmake ninja-build g++ gcc-10 g++-10 nvidia-cuda-toolkit
+          sudo apt-get install -y cmake ninja-build g++ gcc-10 g++-10 nvidia-cuda-toolkit ocl-icd-opencl-dev
+
+      - name: Verify build toolchain
+        run: |
+          cmake --version
+          ninja --version
+          g++-10 --version | head -n 1
+          nvcc --version
 
       - name: Configure
         run: |
@@ -64,10 +71,17 @@ jobs:
         run: |
           test -f bundle/LensDiff.ofx.bundle/Contents/Linux-x86-64/LensDiff.ofx
           test -f bundle/LensDiff.ofx.bundle/Contents/Resources/com.moazelgabry.LensDiff.png
-          if ! find build-linux \( -iname 'LensDiffCuda.cu.o' -o -iname 'LensDiffCuda.cu.obj' \) | grep -q .; then
-            echo "Plugin CUDA object was not built."
-            exit 1
-          fi
+          for object in LensDiffCuda.cu LensDiffCudaVkFFT.cu LensDiffOpenCL.cpp LensDiffOpenCLVkFFT.cpp; do
+            if ! find build-linux \( -iname "${object}.o" -o -iname "${object}.obj" \) | grep -q .; then
+              echo "Plugin object was not built: ${object}"
+              exit 1
+            fi
+          done
+          plugin="bundle/LensDiff.ofx.bundle/Contents/Linux-x86-64/LensDiff.ofx"
+          readelf -d "${plugin}" | grep -q 'libcudart'
+          readelf -d "${plugin}" | grep -q 'libcufft'
+          readelf -d "${plugin}" | grep -q 'libnvrtc'
+          readelf -d "${plugin}" | grep -q 'libOpenCL'
 
       - name: Package Linux portable bundle
         run: |

@@ -11,6 +11,7 @@
 #include <dispatch/dispatch.h>
 
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -21,20 +22,29 @@ namespace {
 
 struct VkFFTPlanKey {
     std::uintptr_t device = 0;
-    int size = 0;
+    std::uintptr_t queue = 0;
+    int width = 0;
+    int height = 0;
     int imageCount = 0;
+    int performR2C = 0;
 
     bool operator==(const VkFFTPlanKey& other) const {
         return device == other.device &&
-               size == other.size &&
-               imageCount == other.imageCount;
+               queue == other.queue &&
+               width == other.width &&
+               height == other.height &&
+               imageCount == other.imageCount &&
+               performR2C == other.performR2C;
     }
 };
 
 struct VkFFTPlanKeyHasher {
     std::size_t operator()(const VkFFTPlanKey& key) const noexcept {
         std::size_t hash = key.device;
-        hash = hash * 2654435761u + static_cast<std::size_t>(key.size);
+        hash = hash * 2654435761u + key.queue;
+        hash = hash * 2654435761u + static_cast<std::size_t>(key.width);
+        hash = hash * 2246822519u + static_cast<std::size_t>(key.height);
+        hash = hash * 668265263u + static_cast<std::size_t>(key.performR2C);
         hash = hash * 2246822519u + static_cast<std::size_t>(key.imageCount);
         return hash;
     }
@@ -44,6 +54,7 @@ struct CachedVkFFTPlan {
     VkFFTApplication app {};
     MTL::Buffer* configBuffer = nullptr;
     pfUINT configBufferSize = 0;
+    std::size_t planBytes = 0;
     // Guards one GPU use at a time. acquirePlan takes this before returning;
     // the caller releases it in the GPU completion handler. The pool grows on
     // demand so concurrent renders with the same geometry each get their own
@@ -64,6 +75,85 @@ std::mutex gVkFFTPlanMutex;
 std::unordered_map<VkFFTPlanKey,
                    std::vector<std::shared_ptr<CachedVkFFTPlan>>,
                    VkFFTPlanKeyHasher> gVkFFTPlans;
+std::size_t gVkFFTPlanTotalBytes = 0;
+constexpr std::size_t kVkFFTPlanBudgetBytes = 3ull * 1024ull * 1024ull * 1024ull;
+
+// Tracks plans acquired by an uncommitted command buffer so abandoning it
+// (without commit) releases the semaphore slots instead of leaking them.
+struct PendingMetalCommandBufferPlans {
+    std::mutex mutex;
+    std::vector<std::shared_ptr<CachedVkFFTPlan>> plans;
+    bool finished = false;
+};
+
+std::mutex gPendingMetalCommandBuffersMutex;
+std::unordered_map<std::uintptr_t, std::shared_ptr<PendingMetalCommandBufferPlans>>
+    gPendingMetalCommandBuffers;
+
+void releasePendingMetalPlans(const std::shared_ptr<PendingMetalCommandBufferPlans>& state) {
+    if (!state) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(state->mutex);
+    if (state->finished) {
+        return;
+    }
+    state->finished = true;
+    for (const auto& plan : state->plans) {
+        if (plan) {
+            dispatch_semaphore_signal(plan->gpuSemaphore);
+        }
+    }
+    state->plans.clear();
+}
+
+void registerPendingMetalPlan(id<MTLCommandBuffer> objcBuffer,
+                              MTL::CommandBuffer* cppBuffer,
+                              const std::shared_ptr<CachedVkFFTPlan>& plan) {
+    if (objcBuffer == nil || cppBuffer == nullptr || !plan) {
+        if (plan) {
+            dispatch_semaphore_signal(plan->gpuSemaphore);
+        }
+        return;
+    }
+    const std::uintptr_t key =
+        reinterpret_cast<std::uintptr_t>((__bridge void*)objcBuffer);
+    std::shared_ptr<PendingMetalCommandBufferPlans> state;
+    bool addHandler = false;
+    {
+        std::lock_guard<std::mutex> lock(gPendingMetalCommandBuffersMutex);
+        auto it = gPendingMetalCommandBuffers.find(key);
+        if (it == gPendingMetalCommandBuffers.end()) {
+            state = std::make_shared<PendingMetalCommandBufferPlans>();
+            gPendingMetalCommandBuffers.emplace(key, state);
+            addHandler = true;
+        } else {
+            state = it->second;
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lock(state->mutex);
+        if (state->finished) {
+            dispatch_semaphore_signal(plan->gpuSemaphore);
+            return;
+        }
+        state->plans.push_back(plan);
+    }
+    if (addHandler) {
+        cppBuffer->addCompletedHandler(^(MTL::CommandBuffer*) {
+            std::shared_ptr<PendingMetalCommandBufferPlans> completed;
+            {
+                std::lock_guard<std::mutex> lock(gPendingMetalCommandBuffersMutex);
+                auto it = gPendingMetalCommandBuffers.find(key);
+                if (it != gPendingMetalCommandBuffers.end()) {
+                    completed = it->second;
+                    gPendingMetalCommandBuffers.erase(it);
+                }
+            }
+            releasePendingMetalPlans(completed);
+        });
+    }
+}
 
 std::string vkfftResultText(VkFFTResult result) {
     return std::string(getVkFFTErrorString(result));
@@ -73,11 +163,18 @@ std::string vkfftResultText(VkFFTResult result) {
 // because initializeVkFFT can take ~100 ms and must not stall other threads.
 std::shared_ptr<CachedVkFFTPlan> makePlan(MTL::Device* deviceCpp,
                                           MTL::CommandQueue* queueCpp,
-                                          int size,
+                                          int width,
+                                          int height,
                                           int imageCount,
+                                          int performR2C,
                                           std::string* error) {
-    const NSUInteger bufferBytes = static_cast<NSUInteger>(size) *
-                                   static_cast<NSUInteger>(size) *
+    // R2C plans store only the half-width complex spectrum; C2C plans need
+    // the full complex grid. The placeholder is only needed during init.
+    const NSUInteger rowSamples = performR2C != 0
+        ? static_cast<NSUInteger>(width / 2 + 1)
+        : static_cast<NSUInteger>(width);
+    const NSUInteger bufferBytes = rowSamples *
+                                   static_cast<NSUInteger>(height) *
                                    static_cast<NSUInteger>(imageCount) *
                                    sizeof(float) * 2u;
 
@@ -93,8 +190,8 @@ std::shared_ptr<CachedVkFFTPlan> makePlan(MTL::Device* deviceCpp,
 
     VkFFTConfiguration configuration {};
     configuration.FFTdim = 2;
-    configuration.size[0] = static_cast<pfUINT>(size);
-    configuration.size[1] = static_cast<pfUINT>(size);
+    configuration.size[0] = static_cast<pfUINT>(width);
+    configuration.size[1] = static_cast<pfUINT>(height);
     configuration.numberBatches = static_cast<pfUINT>(imageCount);
     configuration.normalize = 0;
     configuration.device = deviceCpp;
@@ -102,9 +199,12 @@ std::shared_ptr<CachedVkFFTPlan> makePlan(MTL::Device* deviceCpp,
     configuration.buffer = &plan->configBuffer;
     configuration.bufferSize = &plan->configBufferSize;
     configuration.useLUT = 1;
-    configuration.performR2C = 0;
+    configuration.performR2C = performR2C != 0 ? 1 : 0;
     configuration.makeForwardPlanOnly = 0;
     configuration.makeInversePlanOnly = 0;
+    // Batch=1 plans are also used for per-slice execution, where the slice
+    // base is selected via VkFFTLaunchParams::bufferOffset.
+    configuration.specifyOffsetsAtLaunch = imageCount == 1 ? 1 : 0;
 
     const VkFFTResult result = initializeVkFFT(&plan->app, configuration);
     if (result != VKFFT_SUCCESS) {
@@ -113,6 +213,12 @@ std::shared_ptr<CachedVkFFTPlan> makePlan(MTL::Device* deviceCpp,
         }
         return nullptr;
     }
+    plan->planBytes = static_cast<std::size_t>(bufferBytes);
+    // Every encode supplies its own spectrum buffer, so the init-only
+    // placeholder (up to hundreds of MiB for batched field plans) can be
+    // released immediately.
+    plan->configBuffer->release();
+    plan->configBuffer = nullptr;
     return plan;
 }
 
@@ -120,11 +226,13 @@ std::shared_ptr<CachedVkFFTPlan> makePlan(MTL::Device* deviceCpp,
 // Scans the pool for a free entry first; if all entries are in flight, creates
 // a new one so the caller never blocks waiting for a concurrent render to finish.
 bool acquirePlan(id<MTLCommandBuffer> commandBuffer,
-                 int size,
+                 int width,
+                 int height,
                  int imageCount,
+                 int performR2C,
                  std::shared_ptr<CachedVkFFTPlan>* outPlan,
                  std::string* error) {
-    if (commandBuffer == nil || outPlan == nullptr || size <= 0 || imageCount <= 0) {
+    if (commandBuffer == nil || outPlan == nullptr || width <= 0 || height <= 0 || imageCount <= 0) {
         if (error != nullptr) {
             *error = "metal-vkfft-invalid-init";
         }
@@ -143,8 +251,11 @@ bool acquirePlan(id<MTLCommandBuffer> commandBuffer,
 
     const VkFFTPlanKey key {
         reinterpret_cast<std::uintptr_t>(deviceCpp),
-        size,
-        imageCount
+        reinterpret_cast<std::uintptr_t>(queueCpp),
+        width,
+        height,
+        imageCount,
+        performR2C
     };
 
     // Scan the pool for a free entry using a non-blocking semaphore try.
@@ -165,7 +276,7 @@ bool acquirePlan(id<MTLCommandBuffer> commandBuffer,
 
     // Every existing plan for this geometry is in flight. Build a new one.
     // makePlan runs outside the mutex to avoid stalling other threads during init.
-    std::shared_ptr<CachedVkFFTPlan> plan = makePlan(deviceCpp, queueCpp, size, imageCount, error);
+    std::shared_ptr<CachedVkFFTPlan> plan = makePlan(deviceCpp, queueCpp, width, height, imageCount, performR2C, error);
     if (!plan) {
         return false;
     }
@@ -179,6 +290,34 @@ bool acquirePlan(id<MTLCommandBuffer> commandBuffer,
     {
         std::lock_guard<std::mutex> lock(gVkFFTPlanMutex);
         gVkFFTPlans[key].push_back(plan);
+        gVkFFTPlanTotalBytes += plan->planBytes;
+        while (gVkFFTPlanTotalBytes > kVkFFTPlanBudgetBytes) {
+            bool removed = false;
+            for (auto mapIt = gVkFFTPlans.begin(); mapIt != gVkFFTPlans.end() && !removed;) {
+                auto& entries = mapIt->second;
+                for (auto entryIt = entries.begin(); entryIt != entries.end(); ++entryIt) {
+                    if (entryIt->get() == plan.get()) {
+                        continue;
+                    }
+                    auto& candidate = *entryIt;
+                    if (dispatch_semaphore_wait(candidate->gpuSemaphore, DISPATCH_TIME_NOW) == 0) {
+                        dispatch_semaphore_signal(candidate->gpuSemaphore);
+                        gVkFFTPlanTotalBytes -= candidate->planBytes;
+                        entries.erase(entryIt);
+                        removed = true;
+                        break;
+                    }
+                }
+                if (entries.empty()) {
+                    mapIt = gVkFFTPlans.erase(mapIt);
+                } else if (!removed) {
+                    ++mapIt;
+                }
+            }
+            if (!removed) {
+                break;
+            }
+        }
     }
     *outPlan = plan;
     return true;
@@ -186,14 +325,34 @@ bool acquirePlan(id<MTLCommandBuffer> commandBuffer,
 
 }  // namespace
 
-bool lensDiffMetalVkFFTEncodeSquare(id<MTLCommandBuffer> commandBuffer,
-                                    id<MTLComputeCommandEncoder> encoder,
-                                    id<MTLBuffer> spectrum,
-                                    int size,
-                                    int imageCount,
-                                    bool inverse,
-                                    std::string* error) {
-    if (commandBuffer == nil || encoder == nil || spectrum == nil || size <= 0 || imageCount <= 0) {
+void lensDiffMetalVkFFTAbandonCommandBuffer(id<MTLCommandBuffer> commandBuffer) {
+    if (commandBuffer == nil) {
+        return;
+    }
+    const std::uintptr_t key =
+        reinterpret_cast<std::uintptr_t>((__bridge void*)commandBuffer);
+    std::shared_ptr<PendingMetalCommandBufferPlans> state;
+    {
+        std::lock_guard<std::mutex> lock(gPendingMetalCommandBuffersMutex);
+        auto it = gPendingMetalCommandBuffers.find(key);
+        if (it != gPendingMetalCommandBuffers.end()) {
+            state = it->second;
+            gPendingMetalCommandBuffers.erase(it);
+        }
+    }
+    releasePendingMetalPlans(state);
+}
+
+bool lensDiffMetalVkFFTEncodeRect(id<MTLCommandBuffer> commandBuffer,
+                                  id<MTLComputeCommandEncoder> encoder,
+                                  id<MTLBuffer> spectrum,
+                                  int width,
+                                  int height,
+                                  int imageCount,
+                                  bool inverse,
+                                  std::string* error,
+                                  int performR2C) {
+    if (commandBuffer == nil || encoder == nil || spectrum == nil || width <= 0 || height <= 0 || imageCount <= 0) {
         if (error != nullptr) {
             *error = "metal-vkfft-invalid-execute";
         }
@@ -202,7 +361,7 @@ bool lensDiffMetalVkFFTEncodeSquare(id<MTLCommandBuffer> commandBuffer,
 
     // acquirePlan returns with gpuSemaphore already held.
     std::shared_ptr<CachedVkFFTPlan> plan;
-    if (!acquirePlan(commandBuffer, size, imageCount, &plan, error)) {
+    if (!acquirePlan(commandBuffer, width, height, imageCount, performR2C, &plan, error)) {
         return false;
     }
 
@@ -233,11 +392,77 @@ bool lensDiffMetalVkFFTEncodeSquare(id<MTLCommandBuffer> commandBuffer,
         return false;
     }
 
-    // Release the GPU slot when this command buffer finishes on the GPU.
-    dispatch_semaphore_t semaphore = plan->gpuSemaphore;
-    commandBufferCpp->addCompletedHandler(^(MTL::CommandBuffer*) {
-        dispatch_semaphore_signal(semaphore);
-    });
+    // Release the GPU slot when this command buffer finishes on the GPU, or
+    // explicitly when the caller abandons the buffer before committing it.
+    registerPendingMetalPlan(commandBuffer, commandBufferCpp, plan);
+    return true;
+}
+
+bool lensDiffMetalVkFFTEncodeRectPerSlice(id<MTLCommandBuffer> commandBuffer,
+                                          id<MTLComputeCommandEncoder> encoder,
+                                          id<MTLBuffer> spectrum,
+                                          int width,
+                                          int height,
+                                          int sliceCount,
+                                          std::size_t sliceStrideBytes,
+                                          bool inverse,
+                                          std::string* error,
+                                          int performR2C) {
+    if (commandBuffer == nil || encoder == nil || spectrum == nil ||
+        width <= 0 || height <= 0 || sliceCount <= 0 || sliceStrideBytes == 0) {
+        if (error != nullptr) {
+            *error = "metal-vkfft-invalid-execute";
+        }
+        return false;
+    }
+    if (sliceCount > 1) {
+        const std::uint64_t maxOffset =
+            static_cast<std::uint64_t>(sliceCount - 1) * static_cast<std::uint64_t>(sliceStrideBytes);
+        if (maxOffset > static_cast<std::uint64_t>(std::numeric_limits<pfUINT>::max())) {
+            if (error != nullptr) {
+                *error = "metal-vkfft-slice-offset-overflow";
+            }
+            return false;
+        }
+    }
+
+    // acquirePlan returns with gpuSemaphore already held.
+    std::shared_ptr<CachedVkFFTPlan> plan;
+    if (!acquirePlan(commandBuffer, width, height, 1, performR2C, &plan, error)) {
+        return false;
+    }
+
+    MTL::CommandBuffer* commandBufferCpp = (__bridge MTL::CommandBuffer*)commandBuffer;
+    MTL::ComputeCommandEncoder* encoderCpp = (__bridge MTL::ComputeCommandEncoder*)encoder;
+    MTL::Buffer* spectrumBuffer = (__bridge MTL::Buffer*)spectrum;
+    if (commandBufferCpp == nullptr || encoderCpp == nullptr || spectrumBuffer == nullptr) {
+        dispatch_semaphore_signal(plan->gpuSemaphore);
+        if (error != nullptr) {
+            *error = "metal-vkfft-invalid-metal-cpp-bridge";
+        }
+        return false;
+    }
+
+    const int direction = inverse ? 1 : -1;
+    for (int slice = 0; slice < sliceCount; ++slice) {
+        VkFFTLaunchParams launchParams {};
+        launchParams.commandBuffer = commandBufferCpp;
+        launchParams.commandEncoder = encoderCpp;
+        launchParams.buffer = &spectrumBuffer;
+        launchParams.bufferOffset =
+            static_cast<pfUINT>(static_cast<std::uint64_t>(slice) *
+                                static_cast<std::uint64_t>(sliceStrideBytes));
+        const VkFFTResult result = VkFFTAppend(&plan->app, direction, &launchParams);
+        if (result != VKFFT_SUCCESS) {
+            dispatch_semaphore_signal(plan->gpuSemaphore);
+            if (error != nullptr) {
+                *error = "metal-vkfft-append-failed:" + vkfftResultText(result);
+            }
+            return false;
+        }
+    }
+
+    registerPendingMetalPlan(commandBuffer, commandBufferCpp, plan);
     return true;
 }
 

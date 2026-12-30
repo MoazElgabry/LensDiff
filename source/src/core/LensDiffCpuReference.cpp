@@ -7,15 +7,24 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <complex>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <numeric>
 #include <string>
+#include <thread>
 #include <vector>
+
+
+std::shared_ptr<const std::vector<float>> GetLensDiffReferenceRawPsfCached(int pupilSize, int rawPsfSize);
+float GetLensDiffReferenceFirstZeroRadiusCached(int pupilSize, int rawPsfSize);
 
 namespace {
 
@@ -231,6 +240,63 @@ void radix2Fft1d(std::vector<Complex>& data, bool inverse) {
     }
 }
 
+struct BluesteinPlan {
+    int n = 0;
+    int m = 0;
+    std::vector<Complex> chirp;
+    std::vector<Complex> bFft;
+};
+
+std::shared_ptr<const BluesteinPlan> getBluesteinPlan(int n, bool inverse) {
+    // The Bluestein chirp and the transformed kernel depend only on
+    // (n, direction). Reference PSF synthesis calls fft1d thousands of
+    // times for the same row/column length, and recomputing the chirp
+    // (with 2 sin/cos per sample) plus its FFT every row dominated the
+    // cold optics-edit latency on CPU.
+    static std::mutex mutex;
+    static std::map<std::pair<int, int>, std::shared_ptr<const BluesteinPlan>> cache;
+    const std::pair<int, int> key {n, inverse ? 1 : 0};
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        auto found = cache.find(key);
+        if (found != cache.end()) {
+            return found->second;
+        }
+    }
+
+    auto plan = std::make_shared<BluesteinPlan>();
+    plan->n = n;
+    plan->m = nextPowerOfTwo(n * 2 - 1);
+    const double sign = inverse ? 1.0 : -1.0;
+    plan->chirp.resize(static_cast<std::size_t>(n));
+    std::vector<Complex> b(static_cast<std::size_t>(plan->m), Complex(0.0f, 0.0f));
+    for (int i = 0; i < n; ++i) {
+        const double index = static_cast<double>(i);
+        const double phase = sign * static_cast<double>(kPi) * index * index / static_cast<double>(n);
+        const Complex chirp(static_cast<float>(std::cos(phase)), static_cast<float>(std::sin(phase)));
+        const Complex chirpConjugate(static_cast<float>(std::cos(-phase)), static_cast<float>(std::sin(-phase)));
+        plan->chirp[static_cast<std::size_t>(i)] = chirp;
+        b[static_cast<std::size_t>(i)] = chirpConjugate;
+        if (i != 0) {
+            b[static_cast<std::size_t>(plan->m - i)] = chirpConjugate;
+        }
+    }
+    radix2Fft1d(b, false);
+    plan->bFft = std::move(b);
+
+    std::lock_guard<std::mutex> lock(mutex);
+    auto inserted = cache.emplace(key, plan);
+    if (cache.size() > 64U) {
+        // Bounded: row lengths are small fixed set in practice; evict the
+        // first entry if a pathological caller requests many sizes.
+        auto victim = cache.begin();
+        if (victim != inserted.first) {
+            cache.erase(victim);
+        }
+    }
+    return inserted.first->second;
+}
+
 void fft1d(std::vector<Complex>& data, bool inverse) {
     const int n = static_cast<int>(data.size());
     if (n <= 1) {
@@ -241,43 +307,64 @@ void fft1d(std::vector<Complex>& data, bool inverse) {
         return;
     }
 
-    const int m = nextPowerOfTwo(n * 2 - 1);
+    const std::shared_ptr<const BluesteinPlan> plan = getBluesteinPlan(n, inverse);
+    const int m = plan->m;
     std::vector<Complex> a(static_cast<std::size_t>(m), Complex(0.0f, 0.0f));
-    std::vector<Complex> b(static_cast<std::size_t>(m), Complex(0.0f, 0.0f));
-    const double sign = inverse ? 1.0 : -1.0;
-
     for (int i = 0; i < n; ++i) {
-        const double index = static_cast<double>(i);
-        const double phase = sign * static_cast<double>(kPi) * index * index / static_cast<double>(n);
-        const Complex chirp(static_cast<float>(std::cos(phase)), static_cast<float>(std::sin(phase)));
-        const Complex chirpConjugate(static_cast<float>(std::cos(-phase)), static_cast<float>(std::sin(-phase)));
-        a[static_cast<std::size_t>(i)] = data[static_cast<std::size_t>(i)] * chirp;
-        b[static_cast<std::size_t>(i)] = chirpConjugate;
-        if (i != 0) {
-            b[static_cast<std::size_t>(m - i)] = chirpConjugate;
-        }
+        a[static_cast<std::size_t>(i)] = data[static_cast<std::size_t>(i)] * plan->chirp[static_cast<std::size_t>(i)];
     }
-
     radix2Fft1d(a, false);
-    radix2Fft1d(b, false);
     for (int i = 0; i < m; ++i) {
-        a[static_cast<std::size_t>(i)] *= b[static_cast<std::size_t>(i)];
+        a[static_cast<std::size_t>(i)] *= plan->bFft[static_cast<std::size_t>(i)];
     }
     radix2Fft1d(a, true);
 
     const float inverseScale = inverse ? (1.0f / static_cast<float>(n)) : 1.0f;
     for (int i = 0; i < n; ++i) {
-        const double index = static_cast<double>(i);
-        const double phase = sign * static_cast<double>(kPi) * index * index / static_cast<double>(n);
-        const Complex chirp(static_cast<float>(std::cos(phase)), static_cast<float>(std::sin(phase)));
-        data[static_cast<std::size_t>(i)] = a[static_cast<std::size_t>(i)] * chirp * inverseScale;
+        data[static_cast<std::size_t>(i)] =
+            a[static_cast<std::size_t>(i)] * plan->chirp[static_cast<std::size_t>(i)] * inverseScale;
+    }
+}
+
+template <typename Fn>
+void lensDiffParallelFor(int count, Fn&& fn) {
+    if (count <= 0) {
+        return;
+    }
+    unsigned hardware = std::thread::hardware_concurrency();
+    if (hardware == 0) {
+        hardware = 1;
+    }
+    const int threads = std::min<int>(count, static_cast<int>(std::min<unsigned>(hardware, 32U)));
+    if (threads <= 1) {
+        for (int i = 0; i < count; ++i) {
+            fn(i);
+        }
+        return;
+    }
+    std::atomic<int> next {0};
+    auto worker = [&]() {
+        for (;;) {
+            const int i = next.fetch_add(1, std::memory_order_relaxed);
+            if (i >= count) {
+                break;
+            }
+            fn(i);
+        }
+    };
+    std::vector<std::thread> threadsPool;
+    threadsPool.reserve(static_cast<std::size_t>(threads - 1));
+    for (int t = 0; t < threads - 1; ++t) {
+        threadsPool.emplace_back(worker);
+    }
+    worker();
+    for (auto& thread : threadsPool) {
+        thread.join();
     }
 }
 
 void fft2d(std::vector<Complex>& data, int width, int height, bool inverse) {
-    std::vector<Complex> scratch(static_cast<std::size_t>(std::max(width, height)));
-
-    for (int y = 0; y < height; ++y) {
+    lensDiffParallelFor(height, [&](int y) {
         std::vector<Complex> row(static_cast<std::size_t>(width));
         for (int x = 0; x < width; ++x) {
             row[x] = data[static_cast<std::size_t>(y) * width + x];
@@ -286,9 +373,9 @@ void fft2d(std::vector<Complex>& data, int width, int height, bool inverse) {
         for (int x = 0; x < width; ++x) {
             data[static_cast<std::size_t>(y) * width + x] = row[x];
         }
-    }
+    });
 
-    for (int x = 0; x < width; ++x) {
+    lensDiffParallelFor(width, [&](int x) {
         std::vector<Complex> col(static_cast<std::size_t>(height));
         for (int y = 0; y < height; ++y) {
             col[y] = data[static_cast<std::size_t>(y) * width + x];
@@ -297,7 +384,7 @@ void fft2d(std::vector<Complex>& data, int width, int height, bool inverse) {
         for (int y = 0; y < height; ++y) {
             data[static_cast<std::size_t>(y) * width + x] = col[y];
         }
-    }
+    });
 }
 
 std::vector<float> fftShiftSquare(const std::vector<float>& src, int size) {
@@ -1010,6 +1097,7 @@ int estimateAdaptiveSupportRadius(const LensDiffKernel& kernel, int maxRadius) {
         return std::max(4, radiusMax);
     }
 
+    static const bool debugSupport = std::getenv("LENSDIFF_DEBUG_SUPPORT") != nullptr;
     std::vector<float> outsidePeak(static_cast<std::size_t>(radiusMax + 2), 0.0f);
     for (int r = radiusMax; r >= 0; --r) {
         outsidePeak[static_cast<std::size_t>(r)] = std::max(
@@ -1022,6 +1110,10 @@ int estimateAdaptiveSupportRadius(const LensDiffKernel& kernel, int maxRadius) {
         cumulativeEnergy += ringEnergy[static_cast<std::size_t>(r)];
         const float captured = cumulativeEnergy / totalEnergy;
         const float remainingPeak = outsidePeak[static_cast<std::size_t>(std::min(radiusMax + 1, r + 1))];
+        if (debugSupport && (r % 20 == 0 || r == radiusMax)) {
+            std::fprintf(stderr, "DBG support r=%d captured=%.6f remainingPeak/peak=%.5f\n",
+                         r, captured, globalPeak > 0.0f ? remainingPeak / globalPeak : 0.0f);
+        }
         if (captured >= 0.9999f && remainingPeak <= globalPeak * 2e-4f) {
             return std::max(4, r + 1);
         }
@@ -1613,13 +1705,37 @@ std::vector<float> wavelengthsForMode(LensDiffSpectralMode mode) {
     }
 }
 
+int finalizePsfBinFromBaseKernel(const LensDiffParams& params,
+                                 const LensDiffKernel& baseKernel,
+                                 bool keepCoreStructure,
+                                 LensDiffPsfBin* outBin) {
+    const int maxKernelRadiusPx = std::max(4, ResolveLensDiffMaxKernelRadiusPx(params));
+    const float anisotropy = static_cast<float>(params.anisotropyEmphasis);
+    LensDiffKernel meanKernel = azimuthalMeanKernel(baseKernel);
+    LensDiffKernel shapedKernel = reshapeAnisotropy(baseKernel, meanKernel, anisotropy);
+    LensDiffKernel structureKernel;
+    if (keepCoreStructure) {
+        structureKernel = positiveResidualKernel(shapedKernel, meanKernel);
+    }
+    const int effectiveRadius = paddedAdaptiveSupportRadius(
+        estimateAdaptiveSupportRadius(shapedKernel, maxKernelRadiusPx),
+        maxKernelRadiusPx);
+    outBin->full = cropKernelToRadius(shapedKernel, effectiveRadius);
+    if (keepCoreStructure) {
+        outBin->core = cropKernelToRadius(meanKernel, effectiveRadius);
+        outBin->structure = cropKernelToRadius(structureKernel, effectiveRadius);
+    }
+    return effectiveRadius;
+}
+
 void populatePsfBankCacheFromBaseKernels(const LensDiffParams& params,
                                          const LensDiffPsfBankKey& key,
                                          const std::vector<float>& pupil,
                                          int pupilSize,
                                          const std::vector<float>& wavelengths,
                                          std::vector<LensDiffKernel> baseKernels,
-                                         LensDiffPsfBankCache& cache) {
+                                         LensDiffPsfBankCache& cache,
+                                         bool keepCoreStructure = true) {
     cache = {};
     cache.valid = true;
     cache.key = key;
@@ -1630,28 +1746,17 @@ void populatePsfBankCacheFromBaseKernels(const LensDiffParams& params,
     cache.phaseDisplaySize = pupilSize;
     cache.fieldGridSize = 0;
     cache.fieldZones.clear();
-    for (std::size_t i = 0; i < wavelengths.size() && i < baseKernels.size(); ++i) {
-        const float wavelength = wavelengths[i];
-        LensDiffKernel baseKernel = std::move(baseKernels[i]);
-        LensDiffKernel meanKernel = azimuthalMeanKernel(baseKernel);
-        LensDiffKernel shapedKernel = reshapeAnisotropy(baseKernel, meanKernel, static_cast<float>(params.anisotropyEmphasis));
-        LensDiffKernel structureKernel = positiveResidualKernel(shapedKernel, meanKernel);
-        const int maxKernelRadiusPx = std::max(4, ResolveLensDiffMaxKernelRadiusPx(params));
-        const int effectiveRadius = paddedAdaptiveSupportRadius(
-            estimateAdaptiveSupportRadius(shapedKernel, maxKernelRadiusPx),
-            maxKernelRadiusPx);
-
-        meanKernel = cropKernelToRadius(meanKernel, effectiveRadius);
-        shapedKernel = cropKernelToRadius(shapedKernel, effectiveRadius);
-        structureKernel = cropKernelToRadius(structureKernel, effectiveRadius);
-        cache.supportRadiusPx = std::max(cache.supportRadiusPx, effectiveRadius);
-
-        LensDiffPsfBin bin {};
-        bin.wavelengthNm = wavelength;
-        bin.full = shapedKernel;
-        bin.core = meanKernel;
-        bin.structure = structureKernel;
-        cache.bins.push_back(std::move(bin));
+    cache.trimmedCoreStructure = !keepCoreStructure;
+    const std::size_t binCount = std::min(wavelengths.size(), baseKernels.size());
+    cache.bins.resize(binCount);
+    std::vector<int> radii(binCount, 4);
+    lensDiffParallelFor(static_cast<int>(binCount), [&](int index) {
+        const std::size_t i = static_cast<std::size_t>(index);
+        cache.bins[i].wavelengthNm = wavelengths[i];
+        radii[i] = finalizePsfBinFromBaseKernel(params, baseKernels[i], keepCoreStructure, &cache.bins[i]);
+    });
+    for (std::size_t i = 0; i < binCount; ++i) {
+        cache.supportRadiusPx = std::max(cache.supportRadiusPx, radii[i]);
     }
 }
 
@@ -1671,7 +1776,9 @@ void populatePsfBankCacheFromRawPsf(const LensDiffParams& params,
     std::vector<LensDiffKernel> baseKernels;
     baseKernels.reserve(wavelengths.size());
     for (float wavelength : wavelengths) {
-        const float scaleFactor = scaleBase * (wavelength / 550.0f);
+        // scaleBase is at the fixed reference short side; stretch it to
+        // the working kernel radius (see ResolveLensDiffKernelRadiusScale).
+        const float scaleFactor = scaleBase * (wavelength / 550.0f) * ResolveLensDiffKernelRadiusScale(params);
         baseKernels.push_back(makeResampledKernel(rawPsf, rawPsfSize, scaleFactor, maxSupportRadius));
     }
     populatePsfBankCacheFromBaseKernels(params, key, pupil, pupilSize, wavelengths, std::move(baseKernels), cache);
@@ -1699,19 +1806,37 @@ LensDiffKernel buildGaussianKernel(float radiusPx) {
     return kernel;
 }
 
+bool psfDebugNeedsDisplay(LensDiffDebugView view) {
+    return view == LensDiffDebugView::Pupil ||
+           view == LensDiffDebugView::Phase ||
+           view == LensDiffDebugView::PhaseEdge;
+}
+
+bool psfDisplayReady(const LensDiffPsfBankCache& cache, int pupilSize) {
+    const std::size_t expected = static_cast<std::size_t>(pupilSize) * static_cast<std::size_t>(pupilSize);
+    return cache.pupilDisplaySize == pupilSize &&
+           cache.pupilDisplay.size() == expected &&
+           cache.phaseDisplaySize == pupilSize &&
+           cache.phaseDisplay.size() == expected;
+}
+
 void buildPsfBankGlobalOnly(const LensDiffParams& params, LensDiffPsfBankCache& cache) {
     const LensDiffPsfBankKey key = MakeLensDiffPsfBankKey(params);
-    if (cache.valid && cache.key == key) {
+    const int pupilSizeForDisplay = GetLensDiffEffectivePupilResolution(params.pupilResolution);
+    const bool displayReady =
+        !psfDebugNeedsDisplay(params.debugView) || psfDisplayReady(cache, pupilSizeForDisplay);
+    if (cache.valid && cache.key == key && !cache.trimmedCoreStructure &&
+        !cache.hostBinsDeferred && displayReady) {
         return;
     }
     LensDiffScopedTimer timer("cpu-psf-bank-global");
 
     const int pupilSize = GetLensDiffEffectivePupilResolution(params.pupilResolution);
     const int maxKernelRadiusPx = std::max(4, ResolveLensDiffMaxKernelRadiusPx(params));
-    const int rawPsfSize = ChooseLensDiffRawPsfSize(pupilSize, maxKernelRadiusPx);
+    const int rawPsfSize = ChooseLensDiffRawPsfSize(
+        pupilSize, std::max(4, ResolveLensDiffReferenceKernelRadiusPx(params)));
     const std::vector<float> pupil = BuildLensDiffPupilAmplitudeForPsf(params);
-    const std::shared_ptr<const std::vector<float>> referenceRawPsf = GetLensDiffReferenceRawPsfCached(pupilSize, rawPsfSize);
-    const float referenceFirstZeroRadius = std::max(1.0f, estimateFirstMinimumRadius(*referenceRawPsf, rawPsfSize));
+    const float referenceFirstZeroRadius = GetLensDiffReferenceFirstZeroRadiusCached(pupilSize, rawPsfSize);
     const float scaleBase = static_cast<float>(std::max(1.0, ResolveLensDiffDiffractionScalePx(params))) / referenceFirstZeroRadius;
 
     const std::vector<float> wavelengths = wavelengthsForMode(params.spectralMode);
@@ -1727,7 +1852,7 @@ void buildPsfBankGlobalOnly(const LensDiffParams& params, LensDiffPsfBankCache& 
         const std::vector<float> phaseWaves = BuildLensDiffPupilPhaseForPsf(wavelengthParams);
         const std::vector<float> rawPsf = buildShiftedRawPsf(pupil, phaseWaves, pupilSize, rawPsfSize);
         const float chromaticScale = std::max(0.25f, 1.0f + static_cast<float>(params.chromaticSpread) * wavelengthOffset);
-        const float scaleFactor = scaleBase * (wavelength / 550.0f) * chromaticScale;
+        const float scaleFactor = scaleBase * (wavelength / 550.0f) * chromaticScale * ResolveLensDiffKernelRadiusScale(params);
         baseKernels.push_back(makeResampledKernel(rawPsf, rawPsfSize, scaleFactor, maxKernelRadiusPx));
     }
     populatePsfBankCacheFromBaseKernels(params, key, pupil, pupilSize, wavelengths, std::move(baseKernels), cache);
@@ -1763,7 +1888,13 @@ void buildPsfBankInternal(const LensDiffParams& params, LensDiffPsfBankCache& ca
                                     cache.fieldGridSize == 3 &&
                                     cache.fieldZones.size() == 9U &&
                                     cache.fieldKey == fieldKey;
+    const int pupilSize = GetLensDiffEffectivePupilResolution(params.pupilResolution);
+    const bool displayReady =
+        !psfDebugNeedsDisplay(params.debugView) || psfDisplayReady(cache, pupilSize);
     if (cache.valid && cache.key == key &&
+        !cache.trimmedCoreStructure &&
+        !cache.hostBinsDeferred &&
+        displayReady &&
         ((!needFieldZones && cache.fieldZones.empty()) || canReuseFieldZones)) {
         return;
     }
@@ -2033,9 +2164,35 @@ std::shared_ptr<const std::vector<float>> GetLensDiffReferenceRawPsfCached(int p
     const std::vector<float> referencePupil = BuildLensDiffPupilAmplitudeForPsf(referenceParams);
     auto referenceRawPsf =
         std::make_shared<const std::vector<float>>(BuildLensDiffShiftedRawPsf(referencePupil, pupilSize, rawPsfSize));
+    if (cache.size() >= 6U) {
+        cache.erase(cache.begin());
+    }
     cache.emplace(key, referenceRawPsf);
     return referenceRawPsf;
 }
+
+float GetLensDiffReferenceFirstZeroRadiusCached(int pupilSize, int rawPsfSize) {
+    static std::mutex radiusMutex;
+    static std::map<std::pair<int, int>, float> radiusCache;
+    const std::pair<int, int> key {pupilSize, rawPsfSize};
+    {
+        std::lock_guard<std::mutex> lock(radiusMutex);
+        const auto found = radiusCache.find(key);
+        if (found != radiusCache.end()) {
+            return found->second;
+        }
+    }
+    const std::shared_ptr<const std::vector<float>> referenceRawPsf =
+        GetLensDiffReferenceRawPsfCached(pupilSize, rawPsfSize);
+    const float radius = std::max(1.0f, estimateFirstMinimumRadius(*referenceRawPsf, rawPsfSize));
+    std::lock_guard<std::mutex> lock(radiusMutex);
+    if (radiusCache.size() >= 16U) {
+        radiusCache.erase(radiusCache.begin());
+    }
+    radiusCache.emplace(key, radius);
+    return radius;
+}
+
 
 void FinalizeLensDiffPsfBankFromRawPsf(const LensDiffParams& params,
                                        const LensDiffPsfBankKey& key,
@@ -2061,8 +2218,65 @@ void FinalizeLensDiffPsfBankFromBaseKernels(const LensDiffParams& params,
                                             int pupilSize,
                                             const std::vector<float>& wavelengths,
                                             std::vector<LensDiffKernel> baseKernels,
-                                            LensDiffPsfBankCache& cache) {
-    populatePsfBankCacheFromBaseKernels(params, key, pupil, pupilSize, wavelengths, std::move(baseKernels), cache);
+                                            LensDiffPsfBankCache& cache,
+                                            bool keepCoreStructure) {
+    populatePsfBankCacheFromBaseKernels(params, key, pupil, pupilSize, wavelengths, std::move(baseKernels), cache, keepCoreStructure);
+}
+
+void FinalizeLensDiffPsfBanksFromBaseKernels(const std::vector<LensDiffPsfBankFinalizeInput>& banks,
+                                             bool keepCoreStructure) {
+    struct Task {
+        const LensDiffParams* params = nullptr;
+        const LensDiffKernel* baseKernel = nullptr;
+        LensDiffPsfBin* bin = nullptr;
+    };
+    std::vector<Task> tasks;
+    std::size_t taskCount = 0;
+    for (const LensDiffPsfBankFinalizeInput& bank : banks) {
+        if (bank.cache != nullptr && bank.wavelengths != nullptr && bank.baseKernels != nullptr) {
+            taskCount += std::min(bank.wavelengths->size(), bank.baseKernels->size());
+        }
+    }
+    tasks.reserve(taskCount);
+    for (const LensDiffPsfBankFinalizeInput& bank : banks) {
+        if (bank.cache == nullptr) {
+            continue;
+        }
+        LensDiffPsfBankCache& cache = *bank.cache;
+        cache = {};
+        cache.valid = true;
+        if (bank.key != nullptr) {
+            cache.key = *bank.key;
+        }
+        cache.supportRadiusPx = 4;
+        cache.trimmedCoreStructure = !keepCoreStructure;
+        if (bank.params == nullptr || bank.wavelengths == nullptr || bank.baseKernels == nullptr) {
+            continue;
+        }
+        const std::size_t binCount = std::min(bank.wavelengths->size(), bank.baseKernels->size());
+        cache.bins.resize(binCount);
+        for (std::size_t i = 0; i < binCount; ++i) {
+            cache.bins[i].wavelengthNm = (*bank.wavelengths)[i];
+            tasks.push_back(Task {bank.params, &(*bank.baseKernels)[i], &cache.bins[i]});
+        }
+    }
+    std::vector<int> radii(tasks.size(), 4);
+    lensDiffParallelFor(static_cast<int>(tasks.size()), [&](int index) {
+        const std::size_t i = static_cast<std::size_t>(index);
+        const Task& task = tasks[i];
+        radii[i] = finalizePsfBinFromBaseKernel(*task.params, *task.baseKernel, keepCoreStructure, task.bin);
+    });
+    std::size_t taskIndex = 0;
+    for (const LensDiffPsfBankFinalizeInput& bank : banks) {
+        if (bank.cache == nullptr || bank.params == nullptr || bank.wavelengths == nullptr ||
+            bank.baseKernels == nullptr) {
+            continue;
+        }
+        const std::size_t binCount = std::min(bank.wavelengths->size(), bank.baseKernels->size());
+        for (std::size_t i = 0; i < binCount; ++i, ++taskIndex) {
+            bank.cache->supportRadiusPx = std::max(bank.cache->supportRadiusPx, radii[taskIndex]);
+        }
+    }
 }
 
 void EnsureLensDiffPsfBank(const LensDiffParams& params,

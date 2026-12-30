@@ -1736,7 +1736,7 @@ LensDiffBackendType resolveRenderBackend(const OFX::RenderArguments& args, int b
         return preferred;
     }
 #if defined(LENSDIFF_HAS_CUDA) && !defined(__APPLE__)
-    if (args.isEnabledCudaRender && args.pCudaStream != nullptr) {
+    if (args.isEnabledCudaRender) {
         return LensDiffBackendType::Cuda;
     }
 #endif
@@ -1990,7 +1990,8 @@ void logLensDiffRender(bool includeTiming,
        << " maxKernelRadiusPx=" << ResolveLensDiffMaxKernelRadiusPx(params)
        << " debug=" << debugViewName(params.debugView)
        << " spectral=" << spectralModeName(params.spectralMode)
-       << " inputTransfer=" << inputTransferName(params.inputTransfer);
+       << " inputTransfer=" << inputTransferName(params.inputTransfer)
+       << " cudaStream=" << (request.cudaStream != nullptr ? "host" : "null");
     if (!note.empty()) {
         ss << " note=" << note;
     }
@@ -3975,6 +3976,10 @@ public:
         desc.setSupportsMultipleClipPARs(kSupportsMultipleClipPARs);
 #if defined(LENSDIFF_HAS_CUDA) && !defined(__APPLE__)
         desc.setSupportsCudaRender(true);
+        // Hosts only pass a CUDA stream when the plug-in also advertises
+        // stream support; without this Resolve hands us OpenCL buffers
+        // instead of CUDA.
+        desc.setSupportsCudaStream(true);
 #endif
 #ifdef __APPLE__
         desc.setSupportsMetalRender(true);
@@ -4084,7 +4089,7 @@ public:
         page->addChild(*definePushButtonParam(desc, "compositeReset", "Reset Composite", "Reset the composite controls to the currently selected LensDiff preset.", composite));
         auto* resolutionAware = desc.defineBooleanParam("resolutionAware");
         resolutionAware->setLabels("Resolution-aware", "Resolution-aware", "Resolution-aware");
-        resolutionAware->setHint("Run the generated diffraction effect in a UHD-authored internal optics space for more consistent looks across output resolutions while keeping the base image composite on the native plate.");
+        resolutionAware->setHint("Keep optical sizes as a fixed fraction of the frame at any output resolution, working at the frame's own resolution (floored at FHD for small frames) instead of a fixed UHD internal space, while keeping the base image composite on the native plate.");
         resolutionAware->setDefault(lensdiffDefaultValues.resolutionAware);
         page->addChild(*resolutionAware);
 
