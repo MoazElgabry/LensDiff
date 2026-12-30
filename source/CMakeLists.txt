@@ -28,6 +28,8 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
+option(LENSDIFF_BUILD_METAL_HARNESS "Build the standalone macOS Metal smoke harness" OFF)
+
 if(APPLE AND NOT DEFINED CMAKE_OSX_DEPLOYMENT_TARGET)
   set(CMAKE_OSX_DEPLOYMENT_TARGET "13.0" CACHE STRING "Minimum macOS deployment target")
 endif()
@@ -280,6 +282,38 @@ if(APPLE)
 
   add_custom_target(${PLUGIN_BASENAME}MetalLibrary ALL DEPENDS "${GENERATED_METAL_LIBRARY}")
   add_dependencies(${PLUGIN_BASENAME} ${PLUGIN_BASENAME}MetalLibrary)
+
+  if(LENSDIFF_BUILD_METAL_HARNESS)
+    add_executable(LensDiffMetalHarness
+      ../tools/metal_harness/metal_harness.mm
+      src/metal/LensDiffMetal.mm
+      src/metal/LensDiffMetalVkFFT.mm
+      src/core/LensDiffCpuReference.cpp
+      src/core/LensDiffApertureImage.cpp
+      src/core/LensDiffPhase.cpp
+      src/core/LensDiffSpectrum.cpp
+      src/core/LensDiffTransfer.cpp
+      ${COMMON_COLOR_DIR}/ColorManagement.cpp)
+    target_compile_features(LensDiffMetalHarness PRIVATE cxx_std_17)
+    target_include_directories(LensDiffMetalHarness PRIVATE
+      ${CMAKE_CURRENT_SOURCE_DIR}/src
+      ${COMMON_COLOR_DIR}
+      ${CMAKE_CURRENT_SOURCE_DIR}/external/VkFFT/vkFFT
+      ${CMAKE_CURRENT_SOURCE_DIR}/external/VkFFT/metal-cpp)
+    target_compile_options(LensDiffMetalHarness PRIVATE
+      $<$<COMPILE_LANGUAGE:OBJC>:-fobjc-arc>
+      $<$<COMPILE_LANGUAGE:OBJCXX>:-fobjc-arc>)
+    target_link_libraries(LensDiffMetalHarness PRIVATE
+      Threads::Threads
+      "-framework Foundation"
+      "-framework Metal"
+      "-framework QuartzCore"
+      "-framework AppKit"
+      "-framework ApplicationServices"
+      "-framework UniformTypeIdentifiers"
+      "-framework ImageIO")
+    add_dependencies(LensDiffMetalHarness ${PLUGIN_BASENAME}MetalLibrary)
+  endif()
 endif()
 
 if(LENSDIFF_HAS_CUDA)

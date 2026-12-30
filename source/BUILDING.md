@@ -46,6 +46,27 @@ For the Linux custom-aperture import button, the host machine should provide eit
 - `linux-ninja-debug`
 - `macos-ninja-release`
 
+## macOS Metal Smoke Harness
+
+On macOS, configure with `-DLENSDIFF_BUILD_METAL_HARNESS=ON` to build
+`build-<dir>/LensDiffMetalHarness`. Run it directly to exercise the Metal
+backend against the CPU reference and report parity stats; pass `physical`,
+`split-field`, or `all` (default). The GitHub macOS workflow runs it with
+diagnostics enabled and uploads the resulting logs.
+
+Relevant environment variables:
+
+- `LENSDIFF_LOG=1`, `LENSDIFF_TIMING=1`, `LENSDIFF_LOG_FILE=<path>` — backend
+  event/timing diagnostics (stderr and append-only log file).
+- `MTL_DEBUG_LAYER=1`, `MTL_DEBUG_LAYER_ERROR_MODE=nslog`,
+  `MTL_DEBUG_LAYER_WARNING_MODE=nslog` — Metal API validation logs.
+- `LENSDIFF_METAL_LIBRARY_PATH=<path>` — optional explicit `LensDiff.metallib`
+  override (useful for testing the precompiled shader path from a harness
+  binary outside the OFX bundle).
+- `LENSDIFF_METAL_SPLIT_FUSED=0`, `LENSDIFF_METAL_VKFFT_R2C=0`,
+  `LENSDIFF_METAL_VKFFT_R2C_PER_SLICE=1` — rollback/path-selection toggles for
+  A/B diagnostics.
+
 ## Current Backend Status
 
 - CPU reference path is active and remains the correctness anchor.

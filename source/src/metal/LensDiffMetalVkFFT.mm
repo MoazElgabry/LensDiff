@@ -1,6 +1,7 @@
 #if defined(__APPLE__)
 
 #include "LensDiffMetalVkFFT.h"
+#include "../core/LensDiffDiagnostics.h"
 
 #ifndef VKFFT_BACKEND
 #define VKFFT_BACKEND 5
@@ -10,10 +11,12 @@
 
 #include <dispatch/dispatch.h>
 
+#include <chrono>
 #include <cstdint>
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <sstream>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -206,13 +209,27 @@ std::shared_ptr<CachedVkFFTPlan> makePlan(MTL::Device* deviceCpp,
     // base is selected via VkFFTLaunchParams::bufferOffset.
     configuration.specifyOffsetsAtLaunch = imageCount == 1 ? 1 : 0;
 
+    std::ostringstream planNote;
+    planNote << "width=" << width
+             << ",height=" << height
+             << ",images=" << imageCount
+             << ",r2c=" << (performR2C != 0 ? 1 : 0)
+             << ",planBytes=" << bufferBytes;
+    const auto initStart = std::chrono::steady_clock::now();
     const VkFFTResult result = initializeVkFFT(&plan->app, configuration);
+    const double initMs = std::chrono::duration_cast<std::chrono::duration<double, std::milli>>(
+                              std::chrono::steady_clock::now() - initStart)
+                              .count();
+    LogLensDiffTimingStage("metal-vkfft-plan-init", initMs, planNote.str());
     if (result != VKFFT_SUCCESS) {
+        LogLensDiffDiagnosticEvent("metal-vkfft-plan-init-failed",
+                                   planNote.str() + ",result=" + vkfftResultText(result));
         if (error != nullptr) {
             *error = "metal-vkfft-init-failed:" + vkfftResultText(result);
         }
         return nullptr;
     }
+    LogLensDiffDiagnosticEvent("metal-vkfft-plan-created", planNote.str());
     plan->planBytes = static_cast<std::size_t>(bufferBytes);
     // Every encode supplies its own spectrum buffer, so the init-only
     // placeholder (up to hundreds of MiB for batched field plans) can be
@@ -303,6 +320,10 @@ bool acquirePlan(id<MTLCommandBuffer> commandBuffer,
                     if (dispatch_semaphore_wait(candidate->gpuSemaphore, DISPATCH_TIME_NOW) == 0) {
                         dispatch_semaphore_signal(candidate->gpuSemaphore);
                         gVkFFTPlanTotalBytes -= candidate->planBytes;
+                        LogLensDiffDiagnosticEvent(
+                            "metal-vkfft-plan-evicted",
+                            "planBytes=" + std::to_string(candidate->planBytes) +
+                                ",totalBytes=" + std::to_string(gVkFFTPlanTotalBytes));
                         entries.erase(entryIt);
                         removed = true;
                         break;
@@ -339,6 +360,9 @@ void lensDiffMetalVkFFTAbandonCommandBuffer(id<MTLCommandBuffer> commandBuffer) 
             state = it->second;
             gPendingMetalCommandBuffers.erase(it);
         }
+    }
+    if (state) {
+        LogLensDiffDiagnosticEvent("metal-vkfft-abandon", "uncommitted-command-buffer");
     }
     releasePendingMetalPlans(state);
 }

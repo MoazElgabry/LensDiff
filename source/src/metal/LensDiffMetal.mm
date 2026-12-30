@@ -665,6 +665,11 @@ extern id<MTLDevice> gWorkQueueDevice;
 extern id<MTLCommandQueue> gWorkQueue;
 
 std::string lensDiffBundledMetalLibraryPath() {
+    if (const char* overridePath = std::getenv("LENSDIFF_METAL_LIBRARY_PATH")) {
+        if (overridePath != nullptr && *overridePath != '\0') {
+            return std::string(overridePath);
+        }
+    }
     Dl_info info {};
     if (dladdr(reinterpret_cast<const void*>(&RunLensDiffMetal), &info) == 0 || info.dli_fname == nullptr) {
         return {};
@@ -6328,6 +6333,32 @@ bool RunLensDiffMetal(const LensDiffRenderRequest& request,
     }
 
     id<MTLDevice> device = hostQueue.device;
+    {
+        NSString* deviceName = [device name];
+        const char* deviceNameText =
+            deviceName != nil && deviceName.UTF8String != nullptr ? deviceName.UTF8String : "unknown";
+        std::ostringstream deviceNote;
+        deviceNote << "name=" << deviceNameText
+                   << ",recommendedWorkingSetBytes="
+                   << static_cast<unsigned long long>([device recommendedMaxWorkingSetSize])
+                   << ",hasUnifiedMemory=" << ([device hasUnifiedMemory] ? "true" : "false");
+        LogLensDiffDiagnosticEvent("metal-device-info", deviceNote.str());
+    }
+    {
+        auto envOrUnset = [](const char* name) -> std::string {
+            const char* value = std::getenv(name);
+            return (value != nullptr && *value != '\0') ? std::string(value) : std::string("unset");
+        };
+        std::ostringstream featureNote;
+        featureNote << "vkfftR2C=" << envOrUnset("LENSDIFF_METAL_VKFFT_R2C")
+                    << ",vkfftR2CPerSlice=" << envOrUnset("LENSDIFF_METAL_VKFFT_R2C_PER_SLICE")
+                    << ",splitFused=" << envOrUnset("LENSDIFF_METAL_SPLIT_FUSED")
+                    << ",scatterSpatial=" << envOrUnset("LENSDIFF_METAL_SCATTER_SPATIAL")
+                    << ",kernelCacheMB=" << envOrUnset("LENSDIFF_METAL_KERNEL_SPECTRUM_CACHE_MB")
+                    << ",r2cKernelCacheMB=" << envOrUnset("LENSDIFF_METAL_R2C_KERNEL_SPECTRUM_CACHE_MB")
+                    << ",sourceCacheMB=" << envOrUnset("LENSDIFF_METAL_SOURCE_SPECTRUM_CACHE_MB");
+        LogLensDiffDiagnosticEvent("metal-feature-config", featureNote.str());
+    }
     // Resolve provides device-native Metal buffers for the source and destination images. LensDiff
     // submits its GPU passes on a plugin-owned queue on the same device, then writes the final packed
     // image directly into Resolve's destination buffer.
