@@ -974,6 +974,11 @@ int paddedAdaptiveSupportRadiusHost(int estimatedRadius, int maxRadius) {
 // 35-tap kernel 2048x2048 instead of 2000x1125 (measured ~35% slower
 // per transform on an RTX 5090). Padding must stay >= width + kernel - 1
 // for linear (non-circular) convolution, which this preserves.
+//
+// Also require a multiple of 4 so the VkFFT R2C row pitch
+// `2 * (paddedWidth / 2 + 1)` equals `paddedWidth + 2` (odd widths use a
+// different pitch) and so `(paddedWidth + 2) * paddedHeight` slice strides
+// stay 16-byte aligned for per-slice VkFFT buffer offsets.
 int nextFastFourierSize(int value) {
     if (value <= 1) {
         return 1;
@@ -985,7 +990,7 @@ int nextFastFourierSize(int value) {
         return n == 1;
     };
     for (int n = value; ; ++n) {
-        if (isFiveSmooth(n)) {
+        if ((n % 4) == 0 && isFiveSmooth(n)) {
             return n;
         }
     }

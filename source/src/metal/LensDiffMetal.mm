@@ -341,8 +341,10 @@ int nextFastFourierSize(int value) {
         while (n % 5 == 0) n /= 5;
         return n == 1;
     };
+    // Multiple of 4 keeps VkFFT R2C row pitch (paddedWidth + 2) valid for
+    // every padded width and slice offsets 16-byte aligned.
     for (int n = value;; ++n) {
-        if (isFiveSmooth(n)) {
+        if ((n % 4) == 0 && isFiveSmooth(n)) {
             return n;
         }
     }
