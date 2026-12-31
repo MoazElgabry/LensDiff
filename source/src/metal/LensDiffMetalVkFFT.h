@@ -42,4 +42,7 @@ void lensDiffMetalVkFFTAbandonCommandBuffer(id<MTLCommandBuffer> commandBuffer);
 // geometry changes so old padded sizes stop occupying Metal memory.
 void lensDiffMetalVkFFTClearUnusedPlans();
 
+// Releases every cached VkFFT plan. Call only when no GPU work is in flight.
+void lensDiffMetalVkFFTShutdown();
+
 #endif

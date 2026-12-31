@@ -375,6 +375,30 @@ void lensDiffMetalVkFFTClearUnusedPlans() {
     retired.clear();
 }
 
+void lensDiffMetalVkFFTShutdown() {
+    std::vector<std::shared_ptr<PendingMetalCommandBufferPlans>> pending;
+    {
+        std::lock_guard<std::mutex> lock(gPendingMetalCommandBuffersMutex);
+        pending.reserve(gPendingMetalCommandBuffers.size());
+        for (auto& entry : gPendingMetalCommandBuffers) {
+            pending.push_back(entry.second);
+        }
+        gPendingMetalCommandBuffers.clear();
+    }
+    for (const auto& state : pending) {
+        releasePendingMetalPlans(state);
+    }
+    std::unordered_map<VkFFTPlanKey,
+                       std::vector<std::shared_ptr<CachedVkFFTPlan>>,
+                       VkFFTPlanKeyHasher> retired;
+    {
+        std::lock_guard<std::mutex> lock(gVkFFTPlanMutex);
+        retired.swap(gVkFFTPlans);
+        gVkFFTPlanTotalBytes = 0;
+    }
+    retired.clear();
+}
+
 void lensDiffMetalVkFFTAbandonCommandBuffer(id<MTLCommandBuffer> commandBuffer) {
     if (commandBuffer == nil) {
         return;

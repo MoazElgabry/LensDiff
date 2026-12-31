@@ -2621,11 +2621,11 @@ kernel void lensDiffPadPlaneToRealStrideKernel(device const float* src [[buffer(
                                                device float* dst [[buffer(1)]],
                                                constant R2CParamsGpu& params [[buffer(2)]],
                                                uint2 gid [[thread_position_in_grid]]) {
-    if (int(gid.x) >= params.paddedWidth || int(gid.y) >= params.paddedHeight) {
+    if (int(gid.x) >= params.rowStrideFloats || int(gid.y) >= params.paddedHeight) {
         return;
     }
     dst[uint(gid.y) * uint(params.rowStrideFloats) + gid.x] =
-        (int(gid.x) < params.width && int(gid.y) < params.height)
+        (int(gid.x) < params.paddedWidth && int(gid.x) < params.width && int(gid.y) < params.height)
             ? src[uint(gid.y) * uint(params.width) + gid.x]
             : 0.0f;
 }
@@ -4269,6 +4269,19 @@ void dispatch1d256(id<MTLComputeCommandEncoder> encoder,
     [encoder dispatchThreads:MTLSizeMake(count, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 }
 
+// Reduction kernels reduce a full 256-thread scratch array in every group, so
+// always dispatch complete threadgroups. Out-of-range threads still execute
+// the bounds check and contribute zero instead of leaving scratch entries
+// uninitialized.
+void dispatch1d256Groups(id<MTLComputeCommandEncoder> encoder,
+                         id<MTLComputePipelineState> pipeline,
+                         NSUInteger count) {
+    const NSUInteger groups = ceilDiv(count, static_cast<NSUInteger>(256));
+    [encoder setComputePipelineState:pipeline];
+    [encoder dispatchThreadgroups:MTLSizeMake(groups, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+}
+
 bool commitAndWait(id<MTLCommandBuffer> commandBuffer, std::string* error) {
     [commandBuffer commit];
     [commandBuffer waitUntilCompleted];
@@ -4454,7 +4467,7 @@ bool encodeReduceFloatToScalar(id<MTLComputeCommandEncoder> encoder,
     [encoder setBuffer:srcBuffer offset:0 atIndex:0];
     [encoder setBuffer:current offset:0 atIndex:1];
     [encoder setBuffer:paramsBuffer offset:0 atIndex:2];
-    dispatch1d256(encoder, pipelines->reduceFloat, count);
+    dispatch1d256Groups(encoder, pipelines->reduceFloat, count);
 
     NSUInteger currentCount = groups;
     bool useA = false;
@@ -4471,7 +4484,7 @@ bool encodeReduceFloatToScalar(id<MTLComputeCommandEncoder> encoder,
         [encoder setBuffer:current offset:0 atIndex:0];
         [encoder setBuffer:next offset:0 atIndex:1];
         [encoder setBuffer:reduceParamsBuffer offset:0 atIndex:2];
-        dispatch1d256(encoder, pipelines->reduceFloat, currentCount);
+        dispatch1d256Groups(encoder, pipelines->reduceFloat, currentCount);
         current = next;
         currentCount = nextCount;
         useA = !useA;
@@ -5251,7 +5264,7 @@ bool makeScalarSpectrumVkFFTR2CMetal(id<MTLDevice> device,
     [encoder setBuffer:srcPlane offset:0 atIndex:0];
     [encoder setBuffer:work offset:0 atIndex:1];
     [encoder setBuffer:paramsBuffer offset:0 atIndex:2];
-    dispatch2d(encoder, pipelines->padPlaneToRealStride, dims.paddedWidth, dims.paddedHeight);
+    dispatch2d(encoder, pipelines->padPlaneToRealStride, dims.paddedWidth + 2, dims.paddedHeight);
     const bool ok = encodeForwardFftR2C(commandBuffer, encoder, work, dims.paddedWidth, dims.paddedHeight, error);
     [encoder endEncoding];
     if (!finalizeEncodedCommandBuffer(commandBuffer, ok, error)) {
@@ -5737,6 +5750,14 @@ bool buildOpticalPrepAndRawPsfMetal(const LensDiffParams& params,
             const float imageAspect = static_cast<float>(image.width) / static_cast<float>(std::max(1, image.height));
             pupilParams.fitHalfWidth = imageAspect >= 1.0f ? 1.0f : imageAspect;
             pupilParams.fitHalfHeight = imageAspect >= 1.0f ? 1.0f / imageAspect : 1.0f;
+        }
+    }
+
+    if (customImageBuffer == nil) {
+        const float dummy = 0.0f;
+        customImageBuffer = makeSharedBufferWithBytes(device, &dummy, sizeof(dummy), error);
+        if (customImageBuffer == nil) {
+            return false;
         }
     }
 
@@ -6599,7 +6620,7 @@ bool RunLensDiffMetal(const LensDiffRenderRequest& request,
         [encoder setBuffer:imageBuffer offset:0 atIndex:0];
         [encoder setBuffer:current offset:0 atIndex:1];
         [encoder setBuffer:paramsBuffer offset:0 atIndex:2];
-        dispatch1d256(encoder, pipelines->reduceLuma, pixelCount);
+        dispatch1d256Groups(encoder, pipelines->reduceLuma, pixelCount);
 
         NSUInteger currentCount = groups;
         while (currentCount > 1u) {
@@ -6613,7 +6634,7 @@ bool RunLensDiffMetal(const LensDiffRenderRequest& request,
             [encoder setBuffer:current offset:0 atIndex:0];
             [encoder setBuffer:next offset:0 atIndex:1];
             [encoder setBuffer:scalarParamsBuffer offset:0 atIndex:2];
-            dispatch1d256(encoder, pipelines->reduceFloat, currentCount);
+            dispatch1d256Groups(encoder, pipelines->reduceFloat, currentCount);
             current = next;
             currentCount = nextCount;
         }
@@ -7869,6 +7890,20 @@ void RequestLensDiffMetalCacheTrim() {
     gMetalCacheTrimRequested.store(true, std::memory_order_release);
 }
 
+void ShutdownLensDiffMetal() {
+    lensDiffMetalVkFFTShutdown();
+    trimPersistentMetalCaches();
+    {
+        std::lock_guard<std::mutex> lock(gPipelineMutex);
+        gPipelinesPtr.reset();
+    }
+    {
+        std::lock_guard<std::mutex> lock(gWorkQueueMutex);
+        gWorkQueue = nil;
+        gWorkQueueDevice = nil;
+    }
+}
+
 #else
 
 bool RunLensDiffMetal(const LensDiffRenderRequest&,
@@ -7882,5 +7917,7 @@ bool RunLensDiffMetal(const LensDiffRenderRequest&,
 }
 
 void RequestLensDiffMetalCacheTrim() {}
+
+void ShutdownLensDiffMetal() {}
 
 #endif
