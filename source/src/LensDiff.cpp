@@ -3529,6 +3529,7 @@ void LensDiffEffect::refreshDynamicControlVisibility() {
     setParamState(extractionMode_, !simpleMode);
     setParamState(pointEmphasis_, !simpleMode);
     setParamState(apodizationMode_, !simpleMode);
+    setParamState(pupilResolutionAuto_, !simpleMode);
     setParamState(phaseEnabled_, !simpleMode);
 
     if (!simpleMode) return;
