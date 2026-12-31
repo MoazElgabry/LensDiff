@@ -400,6 +400,21 @@ if(WIN32 AND EXISTS "${PLUGIN_ICON_PNG}")
   target_sources(${PLUGIN_BASENAME} PRIVATE "${PLUGIN_ICON_RC}" "${PLUGIN_ICON_ICO}")
 endif()
 
+# CUDA 12 links cudart as a shared DLL (cudart64_12.dll) that neither Fusion
+# nor Resolve guarantees in its own install directory: Resolve ships it next
+# to Resolve.exe, Fusion ships only cufft64_11.dll / nvrtc64_120_0.dll. Bundle
+# it next to the .ofx so Windows finds it via the DLL's own directory on any
+# host. CUDA 13 links cudart statically, so there is nothing to copy then.
+if(WIN32 AND LENSDIFF_HAS_CUDA AND TARGET CUDA::cudart)
+  get_target_property(_lensdiff_cudart_type CUDA::cudart TYPE)
+  if(_lensdiff_cudart_type STREQUAL "SHARED_LIBRARY")
+    add_custom_command(TARGET ${PLUGIN_BASENAME} POST_BUILD
+      COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "$<TARGET_FILE:CUDA::cudart>" "${OFX_OUTPUT_DIR}/$<TARGET_FILE_NAME:CUDA::cudart>"
+      COMMENT "Bundling cudart DLL next to ${PLUGIN_BASENAME}.ofx")
+  endif()
+endif()
+
 if(APPLE)
   file(MAKE_DIRECTORY "${OFX_BUNDLE_CONTENTS_DIR}")
   configure_file("${CMAKE_CURRENT_SOURCE_DIR}/cmake/Info.plist.in" "${CMAKE_CURRENT_BINARY_DIR}/Info.plist" @ONLY)
