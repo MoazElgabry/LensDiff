@@ -6207,8 +6207,7 @@ bool buildPsfBankGlobalOnlyMetal(const LensDiffParams& params,
                                        &pupil, &phaseWaves, &rawPsfBuffer, error)) {
         return false;
     }
-    const float referenceFirstZeroRadius =
-        ResolveLensDiffReferenceFirstZeroRadius(params, pupilSize, rawPsfSize);
+    const float referenceFirstZeroRadius = GetLensDiffReferenceFirstZeroRadius(pupilSize, rawPsfSize);
     const float scaleBase = static_cast<float>(std::max(1.0, ResolveLensDiffDiffractionScalePx(params))) / referenceFirstZeroRadius;
     const std::vector<float> wavelengths = GetLensDiffSpectralWavelengths(params.spectralMode);
 

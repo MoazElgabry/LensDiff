@@ -4405,10 +4405,7 @@ bool sameOpenClPupilParams(const LensDiffParams& a, const LensDiffParams& b) {
            a.customApertureInvert == b.customApertureInvert;
 }
 
-float openClReferenceFirstZeroRadius(const LensDiffParams& params, int pupilSize, int rawPsfSize) {
-    if (params.legacyPsfCalibration) {
-        return GetLensDiffLegacyReferenceFirstZeroRadiusCached(pupilSize, rawPsfSize);
-    }
+float openClReferenceFirstZeroRadius(int pupilSize, int rawPsfSize) {
     return GetLensDiffReferenceFirstZeroRadius(pupilSize, rawPsfSize);
 }
 
@@ -5043,7 +5040,6 @@ bool ensureLensDiffPsfBankOpenCLGpu(cl_command_queue queue,
     bool uniformGeometry = binCount > 0;
     for (const OpenClPsfBuildPlan& plan : plans) {
         if (GetLensDiffEffectivePupilResolution(plan.params.pupilResolution) != pupilSize ||
-            plan.params.legacyPsfCalibration != plans[0].params.legacyPsfCalibration ||
             ChooseLensDiffRawPsfSize(plan.params) != rawPsfSize ||
             std::max(4, ResolveLensDiffMaxKernelRadiusPx(plan.params)) != maxKernelRadiusPx ||
             static_cast<int>(plan.wavelengths.size()) != binCount ||
@@ -5060,8 +5056,7 @@ bool ensureLensDiffPsfBankOpenCLGpu(cl_command_queue queue,
     const int bankCount = static_cast<int>(plans.size());
     const int totalBins = bankCount * binCount;
     const auto prepStart = psfStageNow();
-    const float referenceFirstZeroRadius =
-        openClReferenceFirstZeroRadius(plans[0].params, pupilSize, rawPsfSize);
+    const float referenceFirstZeroRadius = openClReferenceFirstZeroRadius(pupilSize, rawPsfSize);
     LogLensDiffTimingStage("opencl-psf-pref", psfStageMs(stageStart, prepStart));
     LogLensDiffTimingStage("opencl-psf-reference", psfStageMs(prepStart, psfStageNow()));
 

@@ -104,7 +104,6 @@ void openUrl(const std::string& url) {
 struct LensDiffPresetValues {
     bool simpleMode = false;
     bool resolutionAware = true;
-    bool legacyPsfCalibration = false;
     int inputTransfer = 0;
     double threshold = 4.0;
     double softnessStops = 1.0;
@@ -124,7 +123,7 @@ struct LensDiffPresetValues {
     double vaneThickness = 0.01;
     int apodizationMode = 0;
     double diffractionScalePx = 24.0;
-    bool pupilResolutionAuto = false;
+    bool pupilResolutionAuto = true;
     int pupilResolution = 256;
     double maxKernelRadiusPx = 64.0;
     bool phaseEnabled = false;
@@ -443,7 +442,6 @@ LensDiffPresetValues lensdiffFactoryPresetValues() {
     values.pupilResolutionAuto = true;
     values.pupilResolution = 256;
     values.maxKernelRadiusPx = 17.1296296296296;
-    values.legacyPsfCalibration = false;
     values.phaseEnabled = false;
     values.phaseDefocus = 0.0;
     values.phaseAstigmatism0 = 0.0;
@@ -874,7 +872,6 @@ bool lensdiffPresetValuesEqual(const LensDiffPresetValues& a, const LensDiffPres
            a.lookMode == b.lookMode &&
            a.energyMode == b.energyMode &&
            a.resolutionAware == b.resolutionAware &&
-           a.legacyPsfCalibration == b.legacyPsfCalibration &&
            approxEqual(a.effectGain, b.effectGain, 1e-6) &&
            approxEqual(a.coreCompensation, b.coreCompensation, 1e-6) &&
            approxEqual(a.anisotropyEmphasis, b.anisotropyEmphasis, 1e-6) &&
@@ -1122,7 +1119,6 @@ std::string lensdiffPresetValuesAsJson(const LensDiffPresetValues& values) {
     os << "\"simpleMode\":" << (values.simpleMode ? "true" : "false") << ",";
     os << "\"inputTransfer\":" << values.inputTransfer << ",";
     os << "\"resolutionAware\":" << (values.resolutionAware ? "true" : "false") << ",";
-    os << "\"legacyPsfCalibration\":" << (values.legacyPsfCalibration ? "true" : "false") << ",";
     os << "\"threshold\":" << std::setprecision(15) << values.threshold << ",";
     os << "\"softnessStops\":" << std::setprecision(15) << values.softnessStops << ",";
     os << "\"extractionMode\":" << values.extractionMode << ",";
@@ -1207,7 +1203,6 @@ bool parseLensDiffPresetValuesFromJson(const std::string& json, LensDiffPresetVa
     (void)extractJsonBoolField(json, "simpleMode", &values.simpleMode);
     (void)extractJsonIntField(json, "inputTransfer", &values.inputTransfer);
     (void)extractJsonBoolField(json, "resolutionAware", &values.resolutionAware);
-    (void)extractJsonBoolField(json, "legacyPsfCalibration", &values.legacyPsfCalibration);
     (void)extractJsonDoubleField(json, "threshold", &values.threshold);
     (void)extractJsonDoubleField(json, "softnessStops", &values.softnessStops);
     (void)extractJsonIntField(json, "extractionMode", &values.extractionMode);
@@ -1329,7 +1324,7 @@ void saveLensDiffPresetStoreLocked() {
 
     LensDiffPresetStore& store = lensdiffPresetStore();
     os << "{\n";
-    os << "  \"schemaVersion\":2,\n";
+    os << "  \"schemaVersion\":3,\n";
     os << "  \"updatedAtUtc\":\"" << jsonEscape(nowUtcIso8601()) << "\",\n";
     os << "  \"defaultPreset\":{\n";
     os << "    \"id\":\"" << jsonEscape(store.defaultPreset.id) << "\",\n";
@@ -1375,12 +1370,11 @@ double lensdiffMigrateLegacyDiffractionScalePx(double diffractionScalePx,
 }
 
 void lensdiffMigratePresetCalibrationFromLegacy(LensDiffPresetValues* values) {
-    if (values == nullptr || values->legacyPsfCalibration) {
+    if (values == nullptr) {
         return;
     }
     values->diffractionScalePx = lensdiffMigrateLegacyDiffractionScalePx(
         values->diffractionScalePx, values->pupilResolution, values->maxKernelRadiusPx);
-    values->legacyPsfCalibration = false;
 }
 
 void ensureLensDiffPresetStoreLoadedLocked() {
@@ -1410,8 +1404,10 @@ void ensureLensDiffPresetStoreLoadedLocked() {
     }
 
     int schemaVersion = 1;
-    if (!extractJsonIntField(json, "schemaVersion", &schemaVersion) || schemaVersion < 2) {
+    if (!extractJsonIntField(json, "schemaVersion", &schemaVersion) || schemaVersion < 1) {
         schemaVersion = 1;
+    }
+    if (schemaVersion < 3) {
         needsSave = true;
     }
 
@@ -1431,11 +1427,10 @@ void ensureLensDiffPresetStoreLoadedLocked() {
         needsSave = true;
     }
 
-    if (schemaVersion < 2) {
-        // The legacy compatibility flag did not exist before schema 2. The
-        // default preset's D/P/M are reset from the new factory values below,
-        // so it does not need an expensive legacy reference measurement.
-        store.defaultPreset.values.legacyPsfCalibration = false;
+    if (schemaVersion < 3) {
+        // Auto pupil resolution is the new default for previously saved
+        // presets as well.
+        store.defaultPreset.values.pupilResolutionAuto = true;
     }
     if (store.defaultPreset.values.simpleMode != factory.simpleMode) {
         store.defaultPreset.values.simpleMode = factory.simpleMode;
@@ -1477,11 +1472,10 @@ void ensureLensDiffPresetStoreLoadedLocked() {
                 parseLensDiffPresetValuesFromJson(valuesJson, &preset.values);
             }
             if (schemaVersion < 2) {
-                if (!preset.values.legacyPsfCalibration) {
-                    lensdiffMigratePresetCalibrationFromLegacy(&preset.values);
-                }
-                // Old user presets keep their explicit pupil raster value.
-                preset.values.pupilResolutionAuto = false;
+                lensdiffMigratePresetCalibrationFromLegacy(&preset.values);
+            }
+            if (schemaVersion < 3) {
+                preset.values.pupilResolutionAuto = true;
             }
             if (!extractJsonStringField(objectJson, "id", &preset.id) || preset.id.empty()) {
                 preset.id = makePresetId("lensdiff");
@@ -2058,7 +2052,6 @@ void logLensDiffRender(bool includeTiming,
        << " diffractionScalePx=" << ResolveLensDiffDiffractionScalePx(params)
        << " maxKernelRadiusPct=" << params.maxKernelRadiusPx
        << " maxKernelRadiusPx=" << ResolveLensDiffMaxKernelRadiusPx(params)
-       << " legacyPsfCalibration=" << (params.legacyPsfCalibration ? "true" : "false")
        << " debug=" << debugViewName(params.debugView)
        << " spectral=" << spectralModeName(params.spectralMode)
        << " inputTransfer=" << inputTransferName(params.inputTransfer)
@@ -2120,7 +2113,6 @@ public:
         , pupilResolution_(fetchIntParam("pupilResolution"))
         , pupilResolutionChoice_(nullptr)
         , maxKernelRadiusPx_(fetchDoubleParam("maxKernelRadiusPx"))
-        , legacyPsfCalibration_(fetchBooleanParam("legacyPsfCalibration"))
         , phaseEnabled_(fetchBooleanParam("phaseEnabled"))
         , phaseFocus_(fetchDoubleParam("phaseFocus"))
         , phaseAstigmatism_(fetchDoubleParam("phaseAstigmatism"))
@@ -2314,7 +2306,6 @@ private:
     OFX::IntParam* pupilResolution_ = nullptr;
     OFX::ChoiceParam* pupilResolutionChoice_ = nullptr;
     OFX::DoubleParam* maxKernelRadiusPx_ = nullptr;
-    OFX::BooleanParam* legacyPsfCalibration_ = nullptr;
     OFX::BooleanParam* phaseEnabled_ = nullptr;
     OFX::DoubleParam* phaseFocus_ = nullptr;
     OFX::DoubleParam* phaseAstigmatism_ = nullptr;
@@ -2482,7 +2473,6 @@ LensDiffParams LensDiffEffect::resolveParams(double time) const {
     params.diffractionScalePx = diffractionScalePx_->getValueAtTime(time);
     params.pupilResolution = pupilResolution_ ? pupilResolution_->getValueAtTime(time) : 256;
     params.maxKernelRadiusPx = maxKernelRadiusPx_ ? maxKernelRadiusPx_->getValueAtTime(time) : 64.0;
-    params.legacyPsfCalibration = legacyPsfCalibration_ ? legacyPsfCalibration_->getValueAtTime(time) : false;
     DisableLensDiffPhase(&params);
     const bool phaseSuiteEnabled = phaseEnabled_ && phaseEnabled_->getValueAtTime(time);
     if (phaseSuiteEnabled) {
@@ -2555,9 +2545,7 @@ LensDiffParams LensDiffEffect::resolveParams(double time) const {
     params.coreShoulder = coreShoulder_->getValueAtTime(time);
     params.structureShoulder = structureShoulder_->getValueAtTime(time);
     params.debugView = debugViewFromChoice(getChoiceValueAtTime(debugView_, time));
-    // Legacy calibration's measured reference PSF depended on the exact
-    // pupil raster resolution, so legacy projects keep their stored value.
-    if (!params.legacyPsfCalibration && pupilResolutionAuto_ && pupilResolutionAuto_->getValueAtTime(time)) {
+    if (pupilResolutionAuto_ && pupilResolutionAuto_->getValueAtTime(time)) {
         params.pupilResolution = lensdiffAutoPupilResolution(params);
     }
     return params;
@@ -2608,8 +2596,6 @@ LensDiffPresetValues LensDiffEffect::captureCurrentLensDiffPresetValues(double t
         pupilResolutionAuto_ ? pupilResolutionAuto_->getValueAtTime(time) : values.pupilResolutionAuto;
     values.pupilResolution = pupilResolution_ ? pupilResolution_->getValueAtTime(time) : values.pupilResolution;
     values.maxKernelRadiusPx = maxKernelRadiusPx_ ? maxKernelRadiusPx_->getValueAtTime(time) : values.maxKernelRadiusPx;
-    values.legacyPsfCalibration =
-        legacyPsfCalibration_ ? legacyPsfCalibration_->getValueAtTime(time) : values.legacyPsfCalibration;
     values.phaseEnabled = phaseEnabled_ ? phaseEnabled_->getValueAtTime(time) : values.phaseEnabled;
     values.phaseDefocus = phaseDefocus_ ? phaseDefocus_->getValueAtTime(time) : values.phaseDefocus;
     values.phaseAstigmatism0 = phaseAstigmatism0_ ? phaseAstigmatism0_->getValueAtTime(time) : values.phaseAstigmatism0;
@@ -2719,7 +2705,6 @@ void LensDiffEffect::writeOpticsPresetValuesToParams(const LensDiffPresetValues&
     if (pupilResolution_) pupilResolution_->setValue(values.pupilResolution);
     syncPupilResolutionUi(false);
     if (maxKernelRadiusPx_) maxKernelRadiusPx_->setValue(values.maxKernelRadiusPx);
-    if (legacyPsfCalibration_) legacyPsfCalibration_->setValue(values.legacyPsfCalibration);
 }
 
 void LensDiffEffect::writePhasePresetValuesToParams(const LensDiffPresetValues& values) {
@@ -3107,7 +3092,6 @@ bool LensDiffEffect::isLensDiffPresetManagedParam(const std::string& paramName) 
            paramName == "pupilResolution" ||
            paramName == "pupilResolutionChoice" ||
            paramName == "maxKernelRadiusPx" ||
-           paramName == "legacyPsfCalibration" ||
            paramName == "phaseEnabled" ||
            paramName == "phaseFocus" ||
            paramName == "phaseAstigmatism" ||
@@ -3388,12 +3372,7 @@ void LensDiffEffect::updateOpticsControlVisibility() {
     if (pupilResolutionAuto_) {
         pupilResolutionAuto_->getValue(autoPupilResolution);
     }
-    bool legacyPupilCalibration = false;
-    if (legacyPsfCalibration_) {
-        legacyPsfCalibration_->getValue(legacyPupilCalibration);
-    }
-    setParamState(pupilResolutionAuto_, !legacyPupilCalibration);
-    setParamState(pupilResolution_, legacyPupilCalibration || !autoPupilResolution);
+    setParamState(pupilResolution_, !autoPupilResolution);
 }
 
 void LensDiffEffect::updateSpectrumControlVisibility() {
@@ -4345,12 +4324,6 @@ public:
         legacyPupilResolutionChoice->setIsSecret(true);
         page->addChild(*legacyPupilResolutionChoice);
         page->addChild(*defineDoubleParam(desc, "maxKernelRadiusPx", "Kernel Radius %", "Maximum diffraction support radius as a percent of the output frame short side.", optics, lensdiffDefaultValues.maxKernelRadiusPx, 0.37037037037037, 47.4074074074074, 0.05));
-        page->addChild(*defineBooleanParam(desc,
-                                           "legacyPsfCalibration",
-                                           "Legacy Calibration",
-                                           "Compatibility mode for projects saved before the decoupled PSF calibration: keeps the older Diffraction Scale / Pupil Resolution / Kernel Radius interpretation so existing values retain their original look. Leave off for new work and Saved Presets.",
-                                           optics,
-                                           lensdiffDefaultValues.legacyPsfCalibration));
         auto* phasePrimary = desc.defineGroupParam("PhasePrimaryGroup");
         phasePrimary->setLabels("Primary", "Primary", "Primary");
         phasePrimary->setOpen(true);

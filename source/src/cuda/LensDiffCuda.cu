@@ -798,7 +798,6 @@ std::uint64_t diagnosticPsfKeyHash(const LensDiffPsfBankKey& key) {
     hashAppendValue(os, key.vaneCount);
     hashAppendValue(os, key.pupilResolution);
     hashAppendValue(os, key.frameShortSidePx);
-    hashAppendValue(os, key.legacyPsfCalibration ? 1 : 0);
     hashAppendValue(os, key.maxKernelRadiusPx);
     hashAppendValue(os, key.customAperturePath);
     hashAppendValue(os, key.customApertureNormalize);
@@ -7843,51 +7842,20 @@ bool getReferenceRawPsfGpuCuda(int pupilSize,
     return true;
 }
 
-float resolveReferenceFirstZeroRadiusCuda(const LensDiffParams& params,
+float resolveReferenceFirstZeroRadiusCuda(const LensDiffParams&,
                                           int pupilSize,
                                           int rawPsfSize,
-                                          CudaFftPolicy fftPolicy,
-                                          CudaFftBackend requestedFftBackend,
-                                          bool vkfftStrict,
-                                          CudaRenderTimingBreakdown* timing,
-                                          cudaStream_t stream,
-                                          std::string* error,
+                                          CudaFftPolicy,
+                                          CudaFftBackend,
+                                          bool,
+                                          CudaRenderTimingBreakdown*,
+                                          cudaStream_t,
+                                          std::string*,
                                           bool* ok) {
     if (ok != nullptr) {
         *ok = true;
     }
-    if (!params.legacyPsfCalibration) {
-        return GetLensDiffReferenceFirstZeroRadius(pupilSize, rawPsfSize);
-    }
-    if (cudaDebugEnvEnabled("LENSDIFF_CUDA_CPU_REF_PSF")) {
-        return GetLensDiffLegacyReferenceFirstZeroRadiusCached(pupilSize, rawPsfSize);
-    }
-    static std::mutex radiusCacheMutex;
-    static std::map<std::pair<int, int>, float> radiusCache;
-    const std::pair<int, int> radiusKey {pupilSize, rawPsfSize};
-    {
-        std::lock_guard<std::mutex> lock(radiusCacheMutex);
-        auto found = radiusCache.find(radiusKey);
-        if (found != radiusCache.end()) {
-            return found->second;
-        }
-    }
-    std::shared_ptr<const std::vector<float>> referenceRawPsf;
-    if (!getReferenceRawPsfGpuCuda(pupilSize, rawPsfSize, fftPolicy, requestedFftBackend,
-                                   vkfftStrict, timing, stream, &referenceRawPsf, error)) {
-        if (ok != nullptr) *ok = false;
-        return 1.0f;
-    }
-    (void)params;
-    const float radius = std::max(1.0f, estimateFirstMinimumRadiusCuda(*referenceRawPsf, rawPsfSize));
-    {
-        std::lock_guard<std::mutex> lock(radiusCacheMutex);
-        if (radiusCache.size() >= 16U) {
-            radiusCache.erase(radiusCache.begin());
-        }
-        radiusCache.emplace(radiusKey, radius);
-    }
-    return radius;
+    return GetLensDiffReferenceFirstZeroRadius(pupilSize, rawPsfSize);
 }
 
 bool buildPsfBankGlobalOnlyCuda(const LensDiffParams& params,

@@ -1809,8 +1809,7 @@ void populatePsfBankCacheFromRawPsf(const LensDiffParams& params,
                                     int rawPsfSize,
                                     const std::vector<float>& /*referenceRawPsf*/,
                                     LensDiffPsfBankCache& cache) {
-    const float referenceFirstZeroRadius =
-        ResolveLensDiffReferenceFirstZeroRadius(params, pupilSize, rawPsfSize);
+    const float referenceFirstZeroRadius = GetLensDiffReferenceFirstZeroRadius(pupilSize, rawPsfSize);
     const float scaleBase = static_cast<float>(std::max(1.0, ResolveLensDiffDiffractionScalePx(params))) /
                             std::max(1.0f, referenceFirstZeroRadius);
     const int maxSupportRadius = std::max(4, ResolveLensDiffMaxKernelRadiusPx(params));
@@ -1877,8 +1876,7 @@ void buildPsfBankGlobalOnly(const LensDiffParams& params, LensDiffPsfBankCache& 
     const int maxKernelRadiusPx = std::max(4, ResolveLensDiffMaxKernelRadiusPx(params));
     const int rawPsfSize = ChooseLensDiffRawPsfSize(params);
     const std::vector<float> pupil = BuildLensDiffPupilAmplitudeForPsf(params);
-    const float referenceFirstZeroRadius =
-        ResolveLensDiffReferenceFirstZeroRadius(params, pupilSize, rawPsfSize);
+    const float referenceFirstZeroRadius = GetLensDiffReferenceFirstZeroRadius(pupilSize, rawPsfSize);
     const float scaleBase = static_cast<float>(std::max(1.0, ResolveLensDiffDiffractionScalePx(params))) / referenceFirstZeroRadius;
 
     const std::vector<float> wavelengths = wavelengthsForMode(params.spectralMode);
@@ -2007,12 +2005,7 @@ int ChooseLensDiffLegacyRawPsfSize(int pupilSize, int maxKernelRadiusPx) {
 }
 
 int ChooseLensDiffRawPsfSize(const LensDiffParams& params) {
-    const int pupilSize = GetLensDiffEffectivePupilResolution(params.pupilResolution);
-    if (params.legacyPsfCalibration) {
-        return chooseLegacyRawPsfSize(
-            pupilSize, std::max(4, ResolveLensDiffReferenceKernelRadiusPx(params)));
-    }
-    return chooseRawPsfSizeDecoupled(pupilSize);
+    return chooseRawPsfSizeDecoupled(GetLensDiffEffectivePupilResolution(params.pupilResolution));
 }
 
 float GetLensDiffReferenceFirstZeroRadius(int pupilSize, int rawPsfSize) {
@@ -2021,16 +2014,6 @@ float GetLensDiffReferenceFirstZeroRadius(int pupilSize, int rawPsfSize) {
     return static_cast<float>(kLensDiffCircleFirstZeroPerRawOverPupil *
                               static_cast<double>(effectiveRaw) /
                               static_cast<double>(effectivePupil));
-}
-
-float ResolveLensDiffReferenceFirstZeroRadius(const LensDiffParams& params,
-                                              int pupilSize,
-                                              int rawPsfSize) {
-    if (params.legacyPsfCalibration) {
-        return GetLensDiffLegacyReferenceFirstZeroRadiusCached(
-            effectivePupilResolution(pupilSize), rawPsfSize);
-    }
-    return GetLensDiffReferenceFirstZeroRadius(pupilSize, rawPsfSize);
 }
 
 LensDiffPsfBankKey MakeLensDiffPsfBankKey(const LensDiffParams& params) {
@@ -2043,14 +2026,9 @@ LensDiffPsfBankKey MakeLensDiffPsfBankKey(const LensDiffParams& params) {
     key.vaneCount = params.apertureMode == LensDiffApertureMode::Custom ? 0 : params.vaneCount;
     key.pupilResolution = effectivePupilResolution(params.pupilResolution);
     key.frameShortSidePx = ResolveLensDiffOpticsShortSidePx(params);
-    key.legacyPsfCalibration = params.legacyPsfCalibration;
     // Canonicalize the kernel-defining quantities to resolved pixels so
     // authoring percentages that map to the same kernel hit the same cache.
-    // Legacy calibration also depends on the reference-grid radius, so its
-    // original authoring percentage stays in the key.
-    key.maxKernelRadiusPx = params.legacyPsfCalibration
-        ? params.maxKernelRadiusPx
-        : static_cast<double>(std::max(4, ResolveLensDiffMaxKernelRadiusPx(params)));
+    key.maxKernelRadiusPx = static_cast<double>(std::max(4, ResolveLensDiffMaxKernelRadiusPx(params)));
     key.customAperturePath = params.apertureMode == LensDiffApertureMode::Custom ? params.customAperturePath : std::string();
     key.customApertureNormalize = params.apertureMode == LensDiffApertureMode::Custom ? params.customApertureNormalize : true;
     key.customApertureInvert = params.apertureMode == LensDiffApertureMode::Custom ? params.customApertureInvert : false;
