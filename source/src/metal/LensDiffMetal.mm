@@ -190,21 +190,22 @@ std::size_t persistentMetalR2CKernelSpectrumBudgetBytes(id<MTLDevice> device) {
 }
 
 std::uint64_t fingerprintRgbaBuffer(id<MTLBuffer> buffer, int width, int height) {
-    if (buffer == nil || width <= 0 || height <= 0) {
+    if (buffer == nil || width <= 0 || height <= 0 || buffer.contents == nullptr) {
         return 0;
     }
-    const float4* pixels = static_cast<const float4*>(buffer.contents);
+    // MTLBuffer contents are RGBA float4; read them as scalar floats so this
+    // host helper does not depend on Metal shader-language vector typedefs.
+    const float* pixels = static_cast<const float*>(buffer.contents);
     std::uint64_t hash = 1469598103934665603ull;
     const std::size_t pixelCount =
         static_cast<std::size_t>(width) * static_cast<std::size_t>(height);
     for (std::size_t index = 0; index < pixelCount; ++index) {
-        const float4 pixel = pixels[index];
         for (int channel = 0; channel < 3; ++channel) {
             std::uint32_t bits = 0;
-            const float value = channel == 0 ? pixel.x : (channel == 1 ? pixel.y : pixel.z);
+            const float value = pixels[index * 4U + static_cast<std::size_t>(channel)];
             std::memcpy(&bits, &value, sizeof(bits));
             hash ^= static_cast<std::uint64_t>(bits);
-            hash *= 1099511628211ull;
+            hash *= 1099511628211ULL;
         }
     }
     return hash;
