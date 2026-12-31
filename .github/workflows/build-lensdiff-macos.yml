@@ -105,6 +105,20 @@ jobs:
           LENSDIFF_METAL_VKFFT_R2C_PER_SLICE=1 LENSDIFF_METAL_SPLIT_FUSED=0 \
             build-mac/LensDiffMetalHarness split-field 2>&1 | tee -a "${smoke_log}"
 
+      - name: Diagnose Metal harness exit crash
+        if: failure()
+        env:
+          MTL_DEBUG_LAYER: "1"
+          MTL_DEBUG_LAYER_ERROR_MODE: "nslog"
+          MTL_DEBUG_LAYER_WARNING_MODE: "nslog"
+          LENSDIFF_METAL_LIBRARY_PATH: ${{ github.workspace }}/source/build-mac/generated/LensDiff.metallib
+        run: |
+          lldb --batch \
+            -o "run" \
+            -o "thread backtrace all" \
+            -o "quit" \
+            -- build-mac/LensDiffMetalHarness physical || true
+
       - name: Dump macOS diagnostics logs
         if: always()
         run: |
