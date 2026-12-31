@@ -64,6 +64,15 @@ if(WIN32 AND NOT DEFINED CUDAToolkit_ROOT)
   endforeach()
 endif()
 
+# Static cudart on Windows (must be set before find_package, which picks the
+# CUDA::cudart location): CUDA 12's shared cudart64_12.dll is shipped by
+# Resolve next to Resolve.exe but not by Fusion, so a shared link made the
+# plugin fail to load in Fusion. Static cudart keeps the bundle to a single
+# file (cufft/nvrtc DLLs are shipped by both hosts).
+if(WIN32)
+  set(CMAKE_CUDA_RUNTIME_LIBRARY Static CACHE STRING "Use static cudart on Windows" FORCE)
+endif()
+
 find_package(OpenCL QUIET)
 find_package(CUDAToolkit QUIET)
 
@@ -188,14 +197,7 @@ if(LENSDIFF_HAS_CUDA)
     CUDA_STANDARD 17
     CUDA_STANDARD_REQUIRED ON
     CUDA_SEPARABLE_COMPILATION OFF)
-  # Static cudart on Windows: CUDA 12's shared cudart64_12.dll is shipped by
-  # Resolve next to Resolve.exe but not by Fusion, so a shared link made the
-  # plugin fail to load in Fusion. Static cudart keeps the bundle to a single
-  # file (cufft/nvrtc DLLs are shipped by both hosts).
-  if(WIN32)
-    set_target_properties(${PLUGIN_BASENAME} PROPERTIES
-      CUDA_RUNTIME_LIBRARY Static)
-  elseif(UNIX AND NOT APPLE)
+  if(UNIX AND NOT APPLE)
     set_target_properties(${PLUGIN_BASENAME} PROPERTIES
       CUDA_RUNTIME_LIBRARY Shared)
   endif()
