@@ -19,6 +19,7 @@
 #include <atomic>
 #include <cmath>
 #include <complex>
+#include <cstdio>
 #include <cstring>
 #include <cstdint>
 #include <cstdlib>
