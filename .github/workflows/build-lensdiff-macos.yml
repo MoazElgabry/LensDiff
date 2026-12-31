@@ -115,8 +115,8 @@ jobs:
         run: |
           lldb --batch \
             -o "run" \
-            -o "thread backtrace all" \
-            -o "quit" \
+            -k "thread backtrace all" \
+            -k "quit" \
             -- build-mac/LensDiffMetalHarness physical || true
 
       - name: Dump macOS diagnostics logs
