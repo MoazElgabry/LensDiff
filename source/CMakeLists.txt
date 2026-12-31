@@ -176,7 +176,15 @@ if(LENSDIFF_HAS_CUDA)
   target_include_directories(${PLUGIN_BASENAME} SYSTEM PRIVATE
     ${CUDAToolkit_INCLUDE_DIRS}
     ${CMAKE_CURRENT_SOURCE_DIR}/external/VkFFT/vkFFT)
-  target_link_libraries(${PLUGIN_BASENAME} PRIVATE CUDA::cudart CUDA::cufft CUDA::nvrtc)
+  # CUDA::cudart is always the shared import lib (cudart64_12.dll on CUDA 12),
+  # which only Resolve ships next to its exe; link the static runtime on
+  # Windows so the bundle stays a single file (cufft/nvrtc DLLs are shipped
+  # by both Fusion and Resolve).
+  if(WIN32 AND TARGET CUDA::cudart_static)
+    target_link_libraries(${PLUGIN_BASENAME} PRIVATE CUDA::cudart_static CUDA::cufft CUDA::nvrtc)
+  else()
+    target_link_libraries(${PLUGIN_BASENAME} PRIVATE CUDA::cudart CUDA::cufft CUDA::nvrtc)
+  endif()
   if(TARGET CUDA::cuda_driver)
     target_link_libraries(${PLUGIN_BASENAME} PRIVATE CUDA::cuda_driver)
   else()
