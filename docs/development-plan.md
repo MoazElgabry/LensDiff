@@ -759,3 +759,4 @@
 - 2026-12-31 (macOS build fix)
   - Fixed the macOS CI compile failure in LensDiffMetal.mm where the host-side fingerprintRgbaBuffer helper used the Metal shader-language float4 type. It now reads MTLBuffer RGBA contents as scalar floats, avoiding any dependency on shader vector typedefs in host Objective-C++.
   - Follow-up: the first Linux CI build of the fix exposed a missing <cstring> include in LensDiffCuda.cu (std::memcpy/std::strcmp only resolved transitively on MSVC); added the explicit include.
+  - Follow-up: with macOS compilation passing, the Metal smoke harness hit VkFFT 1.3.4 shader compile errors because its Metal codegen emitted push-constant fields at program scope without a PushConsts struct declaration. Added a shadow vkFFT_PushConstants.h under source/external/VkFFTOverride with a Metal struct branch and placed that include root before vendored VkFFT.
