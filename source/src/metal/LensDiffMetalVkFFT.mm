@@ -7,7 +7,7 @@
 #define VKFFT_BACKEND 5
 #endif
 
-#include "../../external/VkFFT/vkFFT/vkFFT.h"
+#include "vkFFT.h"
 
 #include <dispatch/dispatch.h>
 
