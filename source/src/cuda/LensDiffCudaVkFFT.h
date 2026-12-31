@@ -59,3 +59,7 @@ bool lensDiffCudaVkFFTExecConvolution(LensDiffCudaVkFFTPlanLease* plan,
                                       void* kernelSpectra,
                                       void* outputPlanes,
                                       std::string* error);
+
+// Drops every cached VkFFT plan that is not currently leased. Called when
+// the optical shape changes so old padded geometries stop occupying VRAM.
+void lensDiffCudaVkFFTClearUnusedPlans();

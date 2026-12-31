@@ -38,4 +38,8 @@ bool lensDiffMetalVkFFTEncodeRectPerSlice(id<MTLCommandBuffer> commandBuffer,
 // already completed.
 void lensDiffMetalVkFFTAbandonCommandBuffer(id<MTLCommandBuffer> commandBuffer);
 
+// Drops every cached VkFFT plan whose GPU slot is idle. Called when optical
+// geometry changes so old padded sizes stop occupying Metal memory.
+void lensDiffMetalVkFFTClearUnusedPlans();
+
 #endif

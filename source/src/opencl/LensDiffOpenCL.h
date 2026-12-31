@@ -10,3 +10,7 @@ bool RunLensDiffOpenCL(const LensDiffRenderRequest& request,
                        const LensDiffParams& params,
                        LensDiffPsfBankCache& cache,
                        std::string* error);
+
+// Requests release of stale process-wide OpenCL caches at the start of the
+// next render. Entries still used by an active render are preserved.
+void RequestLensDiffOpenCLCacheTrim();

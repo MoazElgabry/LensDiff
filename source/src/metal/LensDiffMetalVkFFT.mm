@@ -346,6 +346,35 @@ bool acquirePlan(id<MTLCommandBuffer> commandBuffer,
 
 }  // namespace
 
+void lensDiffMetalVkFFTClearUnusedPlans() {
+    std::vector<std::shared_ptr<CachedVkFFTPlan>> retired;
+    {
+        std::lock_guard<std::mutex> lock(gVkFFTPlanMutex);
+        for (auto mapIt = gVkFFTPlans.begin(); mapIt != gVkFFTPlans.end();) {
+            auto& entries = mapIt->second;
+            for (auto entryIt = entries.begin(); entryIt != entries.end();) {
+                auto& candidate = *entryIt;
+                if (candidate &&
+                    dispatch_semaphore_wait(candidate->gpuSemaphore, DISPATCH_TIME_NOW) == 0) {
+                    dispatch_semaphore_signal(candidate->gpuSemaphore);
+                    gVkFFTPlanTotalBytes -= candidate->planBytes;
+                    retired.push_back(candidate);
+                    entryIt = entries.erase(entryIt);
+                } else {
+                    ++entryIt;
+                }
+            }
+            if (entries.empty()) {
+                mapIt = gVkFFTPlans.erase(mapIt);
+            } else {
+                ++mapIt;
+            }
+        }
+    }
+    // Retired plans release their VkFFT/Metal resources here, outside the lock.
+    retired.clear();
+}
+
 void lensDiffMetalVkFFTAbandonCommandBuffer(id<MTLCommandBuffer> commandBuffer) {
     if (commandBuffer == nil) {
         return;

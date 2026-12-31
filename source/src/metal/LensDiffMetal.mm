@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <complex>
 #include <cstring>
@@ -115,11 +116,14 @@ std::size_t metalAutoCapCacheBudget(id<MTLDevice> device,
 struct PersistentMetalKernelSpectrum {
     id<MTLBuffer> spectrum = nil;
     std::size_t bytes = 0;
+    std::uint64_t stamp = 0;
 };
 
+std::atomic<bool> gMetalCacheTrimRequested {false};
 std::mutex gPersistentMetalKernelSpectrumMutex;
 std::unordered_map<std::string, std::shared_ptr<PersistentMetalKernelSpectrum>> gPersistentMetalKernelSpectra;
 std::size_t gPersistentMetalKernelSpectrumBytes = 0;
+std::uint64_t gPersistentMetalKernelSpectrumStamp = 0;
 constexpr std::size_t kPersistentMetalKernelSpectrumBudgetBytes = 2ull * 1024ull * 1024ull * 1024ull;
 
 std::size_t persistentMetalKernelSpectrumBudgetBytes(id<MTLDevice> device) {
@@ -294,6 +298,25 @@ void storePersistentMetalSourceSpectrum(id<MTLDevice> device,
     entry.stamp = ++gPersistentMetalSourceSpectrumStamp;
     gPersistentMetalSourceSpectrumBytes += bytes;
     gPersistentMetalSourceSpectra.emplace(key, entry);
+}
+
+void trimPersistentMetalCaches() {
+    {
+        std::lock_guard<std::mutex> lock(gPersistentMetalKernelSpectrumMutex);
+        gPersistentMetalKernelSpectra.clear();
+        gPersistentMetalKernelSpectrumBytes = 0;
+    }
+    {
+        std::lock_guard<std::mutex> lock(gPersistentMetalR2CKernelSpectrumMutex);
+        gPersistentMetalR2CKernelSpectra.clear();
+        gPersistentMetalR2CKernelSpectrumStamps.clear();
+        gPersistentMetalR2CKernelSpectrumBytes = 0;
+    }
+    {
+        std::lock_guard<std::mutex> lock(gPersistentMetalSourceSpectrumMutex);
+        gPersistentMetalSourceSpectra.clear();
+        gPersistentMetalSourceSpectrumBytes = 0;
+    }
 }
 
 template <typename T>
@@ -6383,6 +6406,19 @@ bool RunLensDiffMetal(const LensDiffRenderRequest& request,
     PipelineBundle* pipelines = pipelinesRef.get();
     LogLensDiffDiagnosticEvent("metal-pipelines-ready");
 
+    bool trimRequested = gMetalCacheTrimRequested.exchange(false, std::memory_order_acq_rel);
+    if (!trimRequested && cache.valid) {
+        const LensDiffPsfBankKey currentKey = MakeLensDiffPsfBankKey(params);
+        const LensDiffFieldKey currentFieldKey = MakeLensDiffFieldKey(params);
+        if (!(cache.key == currentKey) || !(cache.fieldKey == currentFieldKey)) {
+            trimRequested = true;
+        }
+    }
+    if (trimRequested) {
+        trimPersistentMetalCaches();
+        lensDiffMetalVkFFTClearUnusedPlans();
+    }
+
     struct MetalRenderTimingBreakdown {
         double psfBankMs = 0.0;
         double sourceFftMs = 0.0;
@@ -6791,6 +6827,7 @@ bool RunLensDiffMetal(const LensDiffRenderRequest& request,
             if (persistent != gPersistentMetalKernelSpectra.end() &&
                 persistent->second && persistent->second->spectrum != nil) {
                 ++timing.kernelCacheHits;
+                persistent->second->stamp = ++gPersistentMetalKernelSpectrumStamp;
                 kernelSpectrumCache.emplace(key, persistent->second);
                 *outSpectrum = persistent->second->spectrum;
                 return true;
@@ -6812,10 +6849,26 @@ bool RunLensDiffMetal(const LensDiffRenderRequest& request,
             if (existing != gPersistentMetalKernelSpectra.end() &&
                 existing->second && existing->second->spectrum != nil) {
                 entry = existing->second;
-            } else if (gPersistentMetalKernelSpectrumBytes + entry->bytes <=
-                       persistentMetalKernelSpectrumBudgetBytes(device)) {
-                gPersistentMetalKernelSpectrumBytes += entry->bytes;
-                gPersistentMetalKernelSpectra.emplace(persistentKey, entry);
+                entry->stamp = ++gPersistentMetalKernelSpectrumStamp;
+            } else {
+                const std::size_t budget = persistentMetalKernelSpectrumBudgetBytes(device);
+                while (!gPersistentMetalKernelSpectra.empty() &&
+                       gPersistentMetalKernelSpectrumBytes + entry->bytes > budget) {
+                    auto oldest = gPersistentMetalKernelSpectra.begin();
+                    for (auto it = gPersistentMetalKernelSpectra.begin();
+                         it != gPersistentMetalKernelSpectra.end(); ++it) {
+                        if (it->second && it->second->stamp < oldest->second->stamp) {
+                            oldest = it;
+                        }
+                    }
+                    gPersistentMetalKernelSpectrumBytes -= oldest->second ? oldest->second->bytes : 0;
+                    gPersistentMetalKernelSpectra.erase(oldest);
+                }
+                if (gPersistentMetalKernelSpectrumBytes + entry->bytes <= budget) {
+                    entry->stamp = ++gPersistentMetalKernelSpectrumStamp;
+                    gPersistentMetalKernelSpectrumBytes += entry->bytes;
+                    gPersistentMetalKernelSpectra.emplace(persistentKey, entry);
+                }
             }
         }
         kernelSpectrumCache.emplace(key, entry);
@@ -6991,8 +7044,12 @@ bool RunLensDiffMetal(const LensDiffRenderRequest& request,
         {
             std::lock_guard<std::mutex> lock(gPersistentMetalR2CKernelSpectrumMutex);
             auto existing = gPersistentMetalR2CKernelSpectra.find(persistentKey);
-            if (existing != gPersistentMetalR2CKernelSpectra.end() && existing->second) {
-                gPersistentMetalR2CKernelSpectrumBytes -= existing->second->bytes;
+            if (existing != gPersistentMetalR2CKernelSpectra.end()) {
+                if (existing->second) {
+                    gPersistentMetalR2CKernelSpectrumBytes -= existing->second->bytes;
+                }
+                gPersistentMetalR2CKernelSpectra.erase(existing);
+                gPersistentMetalR2CKernelSpectrumStamps.erase(persistentKey);
             }
             const std::size_t r2cPersistentBudget = persistentMetalR2CKernelSpectrumBudgetBytes(device);
             while (!gPersistentMetalR2CKernelSpectra.empty() &&
@@ -7002,9 +7059,6 @@ bool RunLensDiffMetal(const LensDiffRenderRequest& request,
                 std::uint64_t oldestStamp = ~0ull;
                 for (auto candidate = gPersistentMetalR2CKernelSpectra.begin();
                      candidate != gPersistentMetalR2CKernelSpectra.end(); ++candidate) {
-                    if (candidate->first == persistentKey) {
-                        continue;
-                    }
                     auto stampIt = gPersistentMetalR2CKernelSpectrumStamps.find(candidate->first);
                     const std::uint64_t stamp = stampIt == gPersistentMetalR2CKernelSpectrumStamps.end()
                         ? 0
@@ -7023,9 +7077,11 @@ bool RunLensDiffMetal(const LensDiffRenderRequest& request,
                 gPersistentMetalR2CKernelSpectrumStamps.erase(oldestKey->first);
                 gPersistentMetalR2CKernelSpectra.erase(oldestKey);
             }
-            gPersistentMetalR2CKernelSpectra[persistentKey] = entry;
-            gPersistentMetalR2CKernelSpectrumStamps[persistentKey] = ++gPersistentMetalR2CKernelSpectrumStamp;
-            gPersistentMetalR2CKernelSpectrumBytes += entry->bytes;
+            if (gPersistentMetalR2CKernelSpectrumBytes + entry->bytes <= r2cPersistentBudget) {
+                gPersistentMetalR2CKernelSpectra[persistentKey] = entry;
+                gPersistentMetalR2CKernelSpectrumStamps[persistentKey] = ++gPersistentMetalR2CKernelSpectrumStamp;
+                gPersistentMetalR2CKernelSpectrumBytes += entry->bytes;
+            }
         }
         kernelSpectrumR2CCache.emplace(key, entry);
         *outSpectrum = entry->spectrum;
@@ -7808,6 +7864,10 @@ bool RunLensDiffMetal(const LensDiffRenderRequest& request,
     return renderScopeResult;
 }
 
+void RequestLensDiffMetalCacheTrim() {
+    gMetalCacheTrimRequested.store(true, std::memory_order_release);
+}
+
 #else
 
 bool RunLensDiffMetal(const LensDiffRenderRequest&,
@@ -7819,5 +7879,7 @@ bool RunLensDiffMetal(const LensDiffRenderRequest&,
     }
     return false;
 }
+
+void RequestLensDiffMetalCacheTrim() {}
 
 #endif

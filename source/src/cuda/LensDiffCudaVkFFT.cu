@@ -263,6 +263,33 @@ PersistentVkFFTPlanRepository& persistentVkFFTPlanRepository() {
     return repository;
 }
 
+void clearUnusedVkFFTPlans() {
+    PersistentVkFFTPlanRepository& repository = persistentVkFFTPlanRepository();
+    std::vector<std::unique_ptr<PersistentVkFFTPlanRepository::PlanEntry>> retired;
+    {
+        std::lock_guard<std::mutex> lock(repository.mutex);
+        for (auto it = repository.entries.begin(); it != repository.entries.end();) {
+            auto& pool = it->second;
+            for (auto entryIt = pool.begin(); entryIt != pool.end();) {
+                if (*entryIt && !(*entryIt)->inUse) {
+                    repository.totalBytes -= ((*entryIt)->planBytes + (*entryIt)->tempBytes);
+                    retired.push_back(std::move(*entryIt));
+                    entryIt = pool.erase(entryIt);
+                } else {
+                    ++entryIt;
+                }
+            }
+            if (pool.empty()) {
+                it = repository.entries.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+    // retired destructs here, outside the repository lock.
+    retired.clear();
+}
+
 bool makePlanEntry(int width,
                    int height,
                    int batchCount,
@@ -435,6 +462,10 @@ PersistentVkFFTPlanRepository* repositoryFromLease(const LensDiffCudaVkFFTPlanLe
 }
 
 }  // namespace
+
+void lensDiffCudaVkFFTClearUnusedPlans() {
+    clearUnusedVkFFTPlans();
+}
 
 LensDiffCudaVkFFTPlanLease::LensDiffCudaVkFFTPlanLease(LensDiffCudaVkFFTPlanLease&& other) noexcept
     : repository(other.repository),

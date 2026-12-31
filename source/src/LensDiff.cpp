@@ -2067,6 +2067,48 @@ void logLensDiffRender(bool includeTiming,
     WriteLensDiffDiagnosticLine(line);
 }
 
+struct LensDiffRenderCacheShape {
+    LensDiffPsfBankKey psfKey {};
+    LensDiffFieldKey fieldKey {};
+    LensDiffBackendType backend = LensDiffBackendType::Auto;
+    LensDiffLookMode lookMode = LensDiffLookMode::Physical;
+    LensDiffDebugView debugView = LensDiffDebugView::Final;
+    LensDiffEnergyMode energyMode = LensDiffEnergyMode::Preserve;
+    bool resolutionAware = false;
+    double scatterAmount = 0.0;
+    double scatterRadius = 0.0;
+    double creativeFringe = 0.0;
+
+    bool operator==(const LensDiffRenderCacheShape& other) const {
+        return psfKey == other.psfKey &&
+               fieldKey == other.fieldKey &&
+               backend == other.backend &&
+               lookMode == other.lookMode &&
+               debugView == other.debugView &&
+               energyMode == other.energyMode &&
+               resolutionAware == other.resolutionAware &&
+               scatterAmount == other.scatterAmount &&
+               scatterRadius == other.scatterRadius &&
+               creativeFringe == other.creativeFringe;
+    }
+};
+
+LensDiffRenderCacheShape lensdiffRenderCacheShape(const LensDiffParams& params,
+                                                  LensDiffBackendType backend) {
+    LensDiffRenderCacheShape shape {};
+    shape.psfKey = MakeLensDiffPsfBankKey(params);
+    shape.fieldKey = MakeLensDiffFieldKey(params);
+    shape.backend = backend;
+    shape.lookMode = params.lookMode;
+    shape.debugView = params.debugView;
+    shape.energyMode = params.energyMode;
+    shape.resolutionAware = params.resolutionAware;
+    shape.scatterAmount = params.scatterAmount;
+    shape.scatterRadius = params.scatterRadius;
+    shape.creativeFringe = params.creativeFringe;
+    return shape;
+}
+
 class LensDiffEffect : public OFX::ImageEffect {
 public:
     struct LensDiffPresetSelection {
@@ -2398,6 +2440,7 @@ private:
     mutable LensDiffPsfBankCache cache_ {};
     mutable std::uint64_t cacheLatestStartedGeneration_ = 0;
     mutable std::uint64_t cacheLatestCommittedGeneration_ = 0;
+    mutable std::optional<LensDiffRenderCacheShape> lastRenderCacheShape_;
 };
 
 bool lensdiffPresetSelectionsEqual(const LensDiffEffect::LensDiffPresetSelection& a,
@@ -3963,6 +4006,36 @@ void LensDiffEffect::render(const OFX::RenderArguments& args) {
         request.requestedBackend = LensDiffBackendType::CpuReference;
         note = "cpu-phase-suite";
     }
+
+    const bool usesStaticDebugCache =
+        params.debugView == LensDiffDebugView::Pupil ||
+        params.debugView == LensDiffDebugView::Psf ||
+        params.debugView == LensDiffDebugView::Otf ||
+        params.debugView == LensDiffDebugView::Phase ||
+        params.debugView == LensDiffDebugView::PhaseEdge ||
+        params.debugView == LensDiffDebugView::FieldPsf ||
+        params.debugView == LensDiffDebugView::ChromaticSplit;
+    if (!usesStaticDebugCache && !cache_.staticDebugPixels.empty()) {
+        std::vector<float>().swap(cache_.staticDebugPixels);
+        cache_.staticDebugView = -1;
+        cache_.staticDebugWidth = 0;
+        cache_.staticDebugHeight = 0;
+    }
+
+    const LensDiffRenderCacheShape renderCacheShape =
+        lensdiffRenderCacheShape(params, request.requestedBackend);
+    if (lastRenderCacheShape_.has_value() && !(*lastRenderCacheShape_ == renderCacheShape)) {
+#if defined(LENSDIFF_HAS_CUDA)
+        RequestLensDiffCudaCacheTrim();
+#endif
+#ifdef __APPLE__
+        RequestLensDiffMetalCacheTrim();
+#endif
+#if defined(LENSDIFF_HAS_OPENCL)
+        RequestLensDiffOpenCLCacheTrim();
+#endif
+    }
+    lastRenderCacheShape_ = renderCacheShape;
 
 #if defined(LENSDIFF_HAS_CUDA)
     if (request.requestedBackend == LensDiffBackendType::Cuda) {

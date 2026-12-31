@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <complex>
@@ -122,7 +123,40 @@ struct CudaBufferPool {
         cudaFree(ptr);
         return true;
     }
+
+    void clear() {
+        std::map<std::pair<int, std::size_t>, std::vector<void*>> retired;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            retired.swap(freeLists);
+            cachedBytes = 0;
+        }
+        if (retired.empty()) {
+            return;
+        }
+        int previousDevice = -1;
+        const bool hadDevice = cudaGetDevice(&previousDevice) == cudaSuccess;
+        int activeDevice = hadDevice ? previousDevice : -1;
+        for (auto& entry : retired) {
+            const int device = entry.first.first;
+            if (device >= 0 && device != activeDevice) {
+                if (cudaSetDevice(device) == cudaSuccess) {
+                    activeDevice = device;
+                }
+            }
+            for (void* ptr : entry.second) {
+                if (ptr != nullptr) {
+                    cudaFree(ptr);
+                }
+            }
+        }
+        if (hadDevice && previousDevice >= 0) {
+            cudaSetDevice(previousDevice);
+        }
+    }
 };
+
+std::atomic<bool> gLensDiffCudaCacheTrimRequested {false};
 
 CudaBufferPool& sharedCudaBufferPool() {
     // Intentionally leaked: avoids cudaFree during DLL/static teardown
@@ -692,6 +726,44 @@ PersistentCudaKernelSpectrumCache& persistentCudaKernelSpectrumCache() {
 PersistentCudaPlanRepository& persistentCudaPlanRepository() {
     static PersistentCudaPlanRepository repository;
     return repository;
+}
+
+void trimPersistentCudaKernelSpectrumCache() {
+    PersistentCudaKernelSpectrumCache& cache = persistentCudaKernelSpectrumCache();
+    decltype(cache.entries) retired;
+    {
+        std::lock_guard<std::mutex> lock(cache.mutex);
+        retired.swap(cache.entries);
+        cache.totalBytes = 0;
+    }
+    // Retired entries destruct outside the lock; active renders keep their
+    // shared_ptr references alive until they finish.
+}
+
+void trimPersistentCudaPlanRepository() {
+    PersistentCudaPlanRepository& repository = persistentCudaPlanRepository();
+    std::vector<std::unique_ptr<PersistentCudaPlanRepository::PlanEntry>> retired;
+    {
+        std::lock_guard<std::mutex> lock(repository.mutex);
+        for (auto it = repository.entries.begin(); it != repository.entries.end();) {
+            auto& pool = it->second;
+            for (auto entryIt = pool.begin(); entryIt != pool.end();) {
+                if (*entryIt && !(*entryIt)->inUse) {
+                    repository.totalWorkBytes -= (*entryIt)->workBytes;
+                    retired.push_back(std::move(*entryIt));
+                    entryIt = pool.erase(entryIt);
+                } else {
+                    ++entryIt;
+                }
+            }
+            if (pool.empty()) {
+                it = repository.entries.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+    retired.clear();
 }
 
 bool LensDiffCudaFieldValidateEnabled() {
@@ -8864,6 +8936,27 @@ bool RunLensDiffCuda(const LensDiffRenderRequest& request,
         resolveCudaFftBackendForSubsystem(CudaFftSubsystem::FieldRender, requestedFftBackend, fftPolicy, nullptr);
     const bool nonFieldExecution = !HasLensDiffFieldPhase(params);
     const bool persistentKernelCacheEnabled = nonFieldExecution || LensDiffCudaPersistentKernelCacheEnabled();
+    // Release caches belonging to a previous optical shape before allocating
+    // this frame's buffers. Explicit plugin shape-change notifications use the
+    // request flag; direct backend callers are covered by the PSF/field key
+    // comparison so stale geometry never accumulates.
+    bool trimRequested = gLensDiffCudaCacheTrimRequested.exchange(false, std::memory_order_acq_rel);
+    if (!trimRequested && cache.valid) {
+        const LensDiffPsfBankKey currentKey = MakeLensDiffPsfBankKey(params);
+        const LensDiffFieldKey currentFieldKey = MakeLensDiffFieldKey(params);
+        if (!(cache.key == currentKey) || !(cache.fieldKey == currentFieldKey)) {
+            trimRequested = true;
+        }
+    }
+    if (trimRequested) {
+        cudaPsfStatsPinnedScratch().release();
+        cudaPsfCropPinnedScratch().release();
+        cudaPsfHashPinnedScratch().release();
+        trimPersistentCudaKernelSpectrumCache();
+        trimPersistentCudaPlanRepository();
+        lensDiffCudaVkFFTClearUnusedPlans();
+        sharedCudaBufferPool().clear();
+    }
     // Cache rollback-toggle environment reads once per render so hot per-zone
     // code does not call std::getenv repeatedly, while still honoring toggles
     // changed between renders (used by the runtime rollback harnesses).
@@ -9340,6 +9433,13 @@ bool RunLensDiffCuda(const LensDiffRenderRequest& request,
     struct CufftR2CPlanCacheEntry {
         cufftHandle handle = 0;
         std::mutex useMutex;
+
+        ~CufftR2CPlanCacheEntry() {
+            if (handle != 0) {
+                cufftDestroy(handle);
+                handle = 0;
+            }
+        }
     };
     static std::unordered_map<std::string, std::shared_ptr<CufftR2CPlanCacheEntry>> r2cPlanCache;
     static std::unordered_map<std::string, std::shared_ptr<CufftR2CPlanCacheEntry>> c2rPlanCache;
@@ -9389,6 +9489,60 @@ bool RunLensDiffCuda(const LensDiffRenderRequest& request,
             std::lock_guard<std::mutex> lock(scratchCacheMutex);
             activeScratchGenerations.erase(currentScratchGeneration);
         });
+    if (trimRequested) {
+        {
+            std::lock_guard<std::mutex> lock(persistentDriverSpectrumMutex);
+            persistentDriverSpectrumCache.clear();
+            persistentDriverSpectrumBytes = 0;
+        }
+        {
+            std::lock_guard<std::mutex> lock(persistentFieldKernelStackMutex);
+            persistentFieldKernelStackCache.clear();
+            persistentFieldKernelStackBytes = 0;
+            spectralKernelStackBuiltKeys.clear();
+        }
+        {
+            std::lock_guard<std::mutex> lock(r2cKernelSpectrumMutex);
+            r2cKernelSpectrumCache.clear();
+            r2cKernelSpectrumStamps.clear();
+            r2cKernelSpectrumBytes = 0;
+            r2cKernelStackBuiltKeys.clear();
+            r2cPlanCache.clear();
+            c2rPlanCache.clear();
+            r2cDriverSpectrumCache.clear();
+            r2cDriverSpectrumBytes = 0;
+            vkfftR2CKernelSpectrumCache.clear();
+            vkfftR2CKernelSpectrumStamps.clear();
+            vkfftR2CKernelSpectrumBytes = 0;
+            vkfftR2CKernelStackBuiltKeys.clear();
+            vkfftR2CStackSlotContent.clear();
+            vkfftR2CDriverSpectrumCache.clear();
+            vkfftR2CDriverSpectrumBytes = 0;
+        }
+        {
+            std::lock_guard<std::mutex> lock(scratchCacheMutex);
+            auto evictInactiveScratch = [&](auto& cache, std::size_t& totalBytes) {
+                for (auto it = cache.begin(); it != cache.end();) {
+                    const bool active =
+                        it->second.generation != 0 &&
+                        activeScratchGenerations.find(it->second.generation) !=
+                            activeScratchGenerations.end();
+                    if (active) {
+                        ++it;
+                        continue;
+                    }
+                    totalBytes = totalBytes >= it->second.bytes
+                        ? totalBytes - it->second.bytes
+                        : 0;
+                    it = cache.erase(it);
+                }
+            };
+            evictInactiveScratch(complexScratchCache, complexScratchBytes);
+            evictInactiveScratch(floatScratchCache, floatScratchBytes);
+            evictInactiveScratch(planeSetScratchCache, planeSetScratchBytes);
+        }
+        sharedCudaBufferPool().clear();
+    }
     // Complex scratch holds the per-zone kernel stacks; at 4K a 9-zone
     // physical field render needs 9 * ~256 MiB (~2.3 GiB), while split
     // mode builds Core+Structure stacks for ~4.5 GiB. Default holds one
@@ -10068,6 +10222,11 @@ bool RunLensDiffCuda(const LensDiffRenderRequest& request,
             std::lock_guard<std::mutex> lock(persistentCache.mutex);
             constexpr std::size_t kMaxPersistentKernelSpectrumBytes = 2048U * 1024U * 1024U;
             const std::size_t spectrumBytes = sharedSpectrum->count * sizeof(cufftComplex);
+            auto existingIt = persistentCache.entries.find(persistentKey);
+            if (existingIt != persistentCache.entries.end()) {
+                persistentCache.totalBytes -= existingIt->second.bytes;
+                persistentCache.entries.erase(existingIt);
+            }
             while (persistentCache.totalBytes + spectrumBytes > kMaxPersistentKernelSpectrumBytes &&
                    !persistentCache.entries.empty()) {
                 auto oldestIt = persistentCache.entries.begin();
@@ -12159,8 +12318,23 @@ bool RunLensDiffCuda(const LensDiffRenderRequest& request,
                     auto it = cache.find(key);
                     if (it != cache.end() && it->second && it->second->handle != 0) {
                         *outEntry = it->second;
+                        newEntry->handle = 0;
                         cufftDestroy(newHandle);
                     } else {
+                        // Bound the plan caches by dropping entries that no
+                        // render currently holds; this cache only grows with
+                        // padded geometry and stream churn.
+                        constexpr std::size_t kMaxCufftR2CPlanEntries = 64U;
+                        if (cache.size() >= kMaxCufftR2CPlanEntries) {
+                            for (auto evict = cache.begin();
+                                 evict != cache.end() && cache.size() >= kMaxCufftR2CPlanEntries;) {
+                                if (evict->second && evict->second.use_count() == 1) {
+                                    evict = cache.erase(evict);
+                                } else {
+                                    ++evict;
+                                }
+                            }
+                        }
                         cache[key] = newEntry;
                         *outEntry = newEntry;
                     }
@@ -14062,4 +14236,8 @@ bool RunLensDiffCuda(const LensDiffRenderRequest& request,
     }
     logTimingBreakdown();
     return copyOk;
+}
+
+void RequestLensDiffCudaCacheTrim() {
+    gLensDiffCudaCacheTrimRequested.store(true, std::memory_order_release);
 }

@@ -2080,6 +2080,7 @@ struct PersistentKernelSpectrum {
     std::uint64_t lastUsedStamp = 0;
 };
 
+std::atomic<bool> gOpenClCacheTrimRequested {false};
 std::mutex gPersistentKernelSpectrumMutex;
 std::unordered_map<std::string, std::shared_ptr<PersistentKernelSpectrum>> gPersistentKernelSpectra;
 std::size_t gPersistentKernelSpectrumBytes = 0;
@@ -2509,6 +2510,7 @@ struct OpenClMainBufferEntry {
 struct OpenClMainBufferSet {
     std::unordered_map<std::string, OpenClMainBufferEntry> roles;
     std::uint64_t lastUsedStamp = 0;
+    std::uint64_t generation = 0;
 };
 
 std::mutex gOpenClMainBufferMutex;
@@ -2543,6 +2545,7 @@ BorrowedMem getOpenClMainBuffer(cl_context context,
         setIt = gOpenClMainBufferSets.emplace(setKey, OpenClMainBufferSet{}).first;
     }
     setIt->second.lastUsedStamp = gOpenClMainBufferNextStamp++;
+    setIt->second.generation = tOpenClScratchRenderGeneration;
     auto& entry = setIt->second.roles[role];
     if (entry.mem && entry.bytes == bytes && entry.flags == flags) {
         return BorrowedMem(entry.mem.get());
@@ -2557,6 +2560,48 @@ BorrowedMem getOpenClMainBuffer(cl_context context,
     entry.bytes = bytes;
     entry.flags = flags;
     return BorrowedMem(mem);
+}
+
+void trimOpenClCachesForRender() {
+    {
+        std::lock_guard<std::mutex> lock(gPersistentKernelSpectrumMutex);
+        gPersistentKernelSpectra.clear();
+        gPersistentKernelSpectrumBytes = 0;
+    }
+    {
+        std::lock_guard<std::mutex> lock(gOpenClScratchMutex);
+        for (auto it = gOpenClScratchEntries.begin(); it != gOpenClScratchEntries.end();) {
+            if (openClScratchGenerationActive(it->second.generation)) {
+                ++it;
+                continue;
+            }
+            gOpenClScratchBytes = gOpenClScratchBytes >= it->second.bytes
+                ? gOpenClScratchBytes - it->second.bytes
+                : 0;
+            it = gOpenClScratchEntries.erase(it);
+        }
+    }
+    {
+        std::unordered_set<std::uint64_t> activeGenerations;
+        {
+            std::lock_guard<std::mutex> lock(gOpenClScratchMutex);
+            activeGenerations = gOpenClScratchActiveGenerations;
+        }
+        std::lock_guard<std::mutex> lock(gOpenClMainBufferMutex);
+        for (auto it = gOpenClMainBufferSets.begin(); it != gOpenClMainBufferSets.end();) {
+            const bool active = it->second.generation != 0 &&
+                activeGenerations.find(it->second.generation) != activeGenerations.end();
+            if (active) {
+                ++it;
+                continue;
+            }
+            it = gOpenClMainBufferSets.erase(it);
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lock(gOpenClSplitSlotContentMutex);
+        gOpenClSplitSlotContent.clear();
+    }
 }
 
 LensDiffImageRect intersectRect(const LensDiffImageRect& a, const LensDiffImageRect& b) {
@@ -5463,6 +5508,18 @@ bool RunLensDiffOpenCL(const LensDiffRenderRequest& request,
         return setError(error, "opencl-missing-context-or-device");
     }
 
+    bool trimRequested = gOpenClCacheTrimRequested.exchange(false, std::memory_order_acq_rel);
+    if (!trimRequested && cache.valid) {
+        const LensDiffPsfBankKey currentKey = MakeLensDiffPsfBankKey(params);
+        const LensDiffFieldKey currentFieldKey = MakeLensDiffFieldKey(params);
+        if (!(cache.key == currentKey) || !(cache.fieldKey == currentFieldKey)) {
+            trimRequested = true;
+        }
+    }
+    if (trimRequested) {
+        trimOpenClCachesForRender();
+    }
+
     const bool imageMode = request.src.openCLImage != nullptr || request.dst.openCLImage != nullptr;
     if (imageMode) {
         if (request.src.openCLImage == nullptr || request.dst.openCLImage == nullptr) {
@@ -5656,13 +5713,19 @@ bool RunLensDiffOpenCL(const LensDiffRenderRequest& request,
     const bool creativeFringeActive = creativeFringePx > 1.0e-6f;
     const bool needCreativePreview = creativeFringeActive ||
                                      (!resolutionAwareActive && debug == kLensDiffDebugCreativeFringe);
+    // Non-field Split needs the Core/Structure planes as the real
+    // convolution intermediates for renderBins, even when they are not
+    // separately displayed as debug outputs. Field Split uses per-zone
+    // temporaries instead and only keeps these when the debug view asks.
+    const bool needCoreBuffer = needCoreOutput || (cache.fieldZones.empty() && needCore);
+    const bool needStructureBuffer = needStructureOutput || (cache.fieldZones.empty() && needStructure);
     BorrowedMem coreEffect;
-    if (needCoreOutput) {
+    if (needCoreBuffer) {
         coreEffect = getOpenClMainBuffer(context, queue, "core-effect",
                                          CL_MEM_READ_WRITE, workingRgbaBytes, error);
     }
     BorrowedMem structureEffect;
-    if (needStructureOutput) {
+    if (needStructureBuffer) {
         structureEffect = getOpenClMainBuffer(context, queue, "structure-effect",
                                               CL_MEM_READ_WRITE, workingRgbaBytes, error);
     }
@@ -5680,7 +5743,7 @@ bool RunLensDiffOpenCL(const LensDiffRenderRequest& request,
         creativePreview = getOpenClMainBuffer(context, queue, "creative-preview",
                                               CL_MEM_READ_WRITE, workingRgbaBytes, error);
     }
-    if ((needCoreOutput && !coreEffect.get()) || (needStructureOutput && !structureEffect.get()) ||
+    if ((needCoreBuffer && !coreEffect.get()) || (needStructureBuffer && !structureEffect.get()) ||
         !effect.get() || !finalImage.get() || (needScatterPreview && !scatterPreview.get()) ||
         (needCreativePreview && !creativePreview.get())) {
         return false;
@@ -6338,4 +6401,8 @@ bool RunLensDiffOpenCL(const LensDiffRenderRequest& request,
                      frameScatterMs - frameEnergyMs, total - frameScatterMs, total);
     }
     return true;
+}
+
+void RequestLensDiffOpenCLCacheTrim() {
+    gOpenClCacheTrimRequested.store(true, std::memory_order_release);
 }
