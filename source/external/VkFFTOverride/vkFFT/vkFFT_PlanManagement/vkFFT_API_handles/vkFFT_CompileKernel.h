@@ -918,7 +918,7 @@ static inline VkFFTResult VkFFT_CompileKernel(VkFFTApplication* app, VkFFTAxis* 
 		return VKFFT_ERROR_FAILED_TO_CREATE_SHADER_MODULE;
 	}
 #elif(VKFFT_BACKEND==5)
-	NS::Error* error;
+	NS::Error* error = nullptr;
 	if (app->configuration.loadApplicationFromString) {
 		char* code;
 		pfUINT codeSize;

@@ -12,7 +12,6 @@
 #include <dispatch/dispatch.h>
 
 #include <chrono>
-#include <cstdio>
 #include <cstdint>
 #include <limits>
 #include <memory>
@@ -66,17 +65,11 @@ struct CachedVkFFTPlan {
     dispatch_semaphore_t gpuSemaphore = dispatch_semaphore_create(1);
 
     ~CachedVkFFTPlan() {
-        std::fprintf(stderr, "[vkfft-plan-dtor] enter plan=%p\n", static_cast<void*>(this));
-        std::fflush(stderr);
         deleteVkFFT(&app);
-        std::fprintf(stderr, "[vkfft-plan-dtor] deleteVkFFT done\n");
-        std::fflush(stderr);
         if (configBuffer != nullptr) {
             configBuffer->release();
             configBuffer = nullptr;
         }
-        std::fprintf(stderr, "[vkfft-plan-dtor] exit\n");
-        std::fflush(stderr);
     }
 };
 
@@ -383,9 +376,6 @@ void lensDiffMetalVkFFTClearUnusedPlans() {
 }
 
 void lensDiffMetalVkFFTShutdown() {
-    std::fprintf(stderr, "[vkfft-shutdown] begin pending=%zu plans=%zu\n",
-                 gPendingMetalCommandBuffers.size(), gVkFFTPlans.size());
-    std::fflush(stderr);
     std::vector<std::shared_ptr<PendingMetalCommandBufferPlans>> pending;
     {
         std::lock_guard<std::mutex> lock(gPendingMetalCommandBuffersMutex);
@@ -406,11 +396,7 @@ void lensDiffMetalVkFFTShutdown() {
         retired.swap(gVkFFTPlans);
         gVkFFTPlanTotalBytes = 0;
     }
-    std::fprintf(stderr, "[vkfft-shutdown] releasing plans=%zu\n", retired.size());
-    std::fflush(stderr);
     retired.clear();
-    std::fprintf(stderr, "[vkfft-shutdown] done\n");
-    std::fflush(stderr);
 }
 
 void lensDiffMetalVkFFTAbandonCommandBuffer(id<MTLCommandBuffer> commandBuffer) {

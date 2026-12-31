@@ -915,7 +915,7 @@ static inline VkFFTResult setConfigurationVkFFT(VkFFTApplication* app, VkFFTConf
 	const char dummy_kernel[50] = "kernel void VkFFT_dummy (){}";
 	const char function_name[20] = "VkFFT_dummy";
 
-	NS::Error* error;
+	NS::Error* error = nullptr;
 	MTL::CompileOptions* compileOptions = MTL::CompileOptions::alloc();
 	NS::String* str_code = NS::String::string(dummy_kernel, NS::UTF8StringEncoding);
 	MTL::Library* dummy_library = app->configuration.device->newLibrary(str_code, compileOptions, &error);

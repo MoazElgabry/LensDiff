@@ -227,8 +227,11 @@ if(APPLE)
   if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/external/VkFFT/vkFFT/vkFFT.h")
     message(FATAL_ERROR "Missing vendored VkFFT at ${CMAKE_CURRENT_SOURCE_DIR}/external/VkFFT.")
   endif()
-  # VkFFT 1.3.4 omits the Metal PushConsts struct in its push-constant codegen.
-  # Keep a minimal header override ahead of the vendored include tree.
+  # VkFFT 1.3.4 has two Metal backend defects: it omits the PushConsts struct
+  # in its push-constant codegen, and its Metal transfer/compile/kernel-prep
+  # paths manually release autoreleased Metal/Foundation objects. Keep header
+  # overrides ahead of the vendored include tree instead of dirtying the
+  # submodule.
   target_include_directories(${PLUGIN_BASENAME} BEFORE PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/external/VkFFTOverride)
   target_include_directories(${PLUGIN_BASENAME} SYSTEM PRIVATE
