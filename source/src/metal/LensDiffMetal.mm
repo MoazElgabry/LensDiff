@@ -7891,17 +7891,27 @@ void RequestLensDiffMetalCacheTrim() {
 }
 
 void ShutdownLensDiffMetal() {
+    std::fprintf(stderr, "[metal-shutdown] begin\n");
+    std::fflush(stderr);
     lensDiffMetalVkFFTShutdown();
+    std::fprintf(stderr, "[metal-shutdown] vkfft done\n");
+    std::fflush(stderr);
     trimPersistentMetalCaches();
+    std::fprintf(stderr, "[metal-shutdown] caches trimmed\n");
+    std::fflush(stderr);
     {
         std::lock_guard<std::mutex> lock(gPipelineMutex);
         gPipelinesPtr.reset();
     }
+    std::fprintf(stderr, "[metal-shutdown] pipelines released\n");
+    std::fflush(stderr);
     {
         std::lock_guard<std::mutex> lock(gWorkQueueMutex);
         gWorkQueue = nil;
         gWorkQueueDevice = nil;
     }
+    std::fprintf(stderr, "[metal-shutdown] queue released\n");
+    std::fflush(stderr);
 }
 
 #else
