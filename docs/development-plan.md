@@ -758,3 +758,4 @@
   - Bumped the project/plugin/installer version to 0.3.0 and removed the version suffix from the OFX display name so LensDiff appears without a version number in host effect lists; the support panel still reports 0.3.0.
 - 2026-12-31 (macOS build fix)
   - Fixed the macOS CI compile failure in LensDiffMetal.mm where the host-side fingerprintRgbaBuffer helper used the Metal shader-language float4 type. It now reads MTLBuffer RGBA contents as scalar floats, avoiding any dependency on shader vector typedefs in host Objective-C++.
+  - Follow-up: the first Linux CI build of the fix exposed a missing <cstring> include in LensDiffCuda.cu (std::memcpy/std::strcmp only resolved transitively on MSVC); added the explicit include.
